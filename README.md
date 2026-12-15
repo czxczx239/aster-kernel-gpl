@@ -1,6 +1,13 @@
-# Aster Kernel
+# Aster Kernel (GPL Edition)
 
-一个**完全从零编写**的 32 位 x86 操作系统内核，用于教学与操作系统开发实践。不复用任何现有内核代码，所有引导、内存、中断、驱动代码均为本项目原创实现。
+一个 32 位 x86 操作系统内核，用于教学与操作系统开发实践。
+
+> **许可证说明**：本仓库采用 **GPL-2.0 only**（与 Linux 内核一致），因此可以在合规前提下参考、借鉴 Linux 早期版本（0.11 / 1.0 等）的设计与代码。当前源码基线照搬自 MIT 版本的 `aster-kernel`，并由本项目贡献者依据 GPLv2 重新授权。
+>
+> - **MIT 原版**：`D:\Projects\aster-kernel`（保持"完全原创、不复用"的定位）
+> - **GPL 分支**：本仓库（面向需要借鉴成熟内核实现的演进路线）
+>
+> 详见 [LICENSE](LICENSE) 与 [docs/LICENSE-NOTE.md](docs/LICENSE-NOTE.md)。
 
 ```
   ___    ____  _____ ____ ____
@@ -91,7 +98,9 @@ aster-kernel/
 
 ## 许可证
 
-MIT License，详见 [LICENSE](LICENSE)。
+**GNU General Public License v2 only**（GPL-2.0，与 Linux 内核一致），详见 [LICENSE](LICENSE) 与 [docs/LICENSE-NOTE.md](docs/LICENSE-NOTE.md)。
+
+本仓库可在合规前提下参考 Linux 早期版本（0.11 / 1.0 等 GPL-2.0 代码）的设计与实现；任何衍生作品分发时必须整体保持 GPL-2.0 授权并提供源代码。
 
 ## 致谢
 
