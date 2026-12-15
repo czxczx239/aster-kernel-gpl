@@ -26,8 +26,17 @@
 #include <keyboard.h>
 #include <memory.h>
 #include <userland.h>
+#include <sched.h>
 
 extern void userland_start(void);
+
+/* 默认运行多任务轮转演示（v0.3.3）。定义 ASTER_RING3_DEMO 可切回
+ * 单用户程序 Ring3 + int 0x80 演示（v0.3.0-0.3.2），两者已在 QEMU 分别实测。 */
+#ifdef ASTER_RING3_DEMO
+#define RUN_DEMO_RING3
+#else
+#define RUN_DEMO_SCHED
+#endif
 
 /* 定时器 IRQ0 处理器：每秒更新一次屏幕右上角时钟 */
 static void timer_handler(registers_t *regs)
@@ -117,11 +126,18 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
     keyboard_init();
     printk("[OK] Keyboard driver ready (IRQ1)\n");
 
-    /* 7. 用户态 + 系统调用（Ring3 测试程序） */
+#ifdef RUN_DEMO_RING3
+    /* 7a. 用户态 + 系统调用（Ring3 测试程序） */
     userland_init();
     __asm__ volatile ("sti");   /* 开中断后再进 Ring3，系统调用才能工作 */
 
     userland_start();           /* 进入 Ring3，测试程序结束后返回点之后不可达 */
+#else
+    /* 7b. 多任务轮转调度器演示（协作式，3 个 Ring0 任务）
+     * 独立栈 + switch_to 保存/恢复 ESP，交替打印各自的 tick。 */
+    __asm__ volatile ("sti");
+    sched_demo();               /* 单向切入任务栈，不返回 */
+#endif
 
     printk("\nSystem ready. Type to echo. Time shown top-right.\n\n");
 

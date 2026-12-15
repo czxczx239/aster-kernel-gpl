@@ -2,7 +2,9 @@
 # 当没有 i686-elf-gcc 时，用本机 LLVM 工具链构建 freestanding i386 ELF 内核
 # 用法: powershell -ExecutionPolicy Bypass -File build-llvm.ps1 [-Run]
 
-param([switch]$Run)
+param([switch]$Run, [switch]$Ring3)
+
+if ($Ring3) { $CFLAGS_DEMO = @("-DASTER_RING3_DEMO") } else { $CFLAGS_DEMO = @() }
 
 $ErrorActionPreference = "Stop"
 $Root  = $PSScriptRoot
@@ -21,18 +23,18 @@ $CFLAGS = @(
 )
 
 $Sources = @(
-  "boot\boot.S","arch\gdt.S","arch\isr.S","arch\user.S",
+  "boot\boot.S","arch\gdt.S","arch\isr.S","arch\user.S","arch\switch.S",
   "kernel\kernel.c","kernel\printk.c","kernel\exception.c",
   "drivers\vga.c","drivers\serial.c","drivers\keyboard.c",
   "arch\gdt.c","arch\idt.c","arch\pic.c","arch\pit.c",
-  "kernel\memory.c","kernel\userland.c"
+  "kernel\memory.c","kernel\userland.c","kernel\sched.c"
 )
 
 $Objects = @()
 foreach ($src in $Sources) {
   $obj = Join-Path $Out (($src -replace '[\\/]','_' -replace '\.(c|S)$','') + "_" + ($src -replace '.*\.','') + ".o")
   Write-Host "  CC  $src"
-  & $CLANG @CFLAGS -c (Join-Path $Root $src) -o $obj
+  & $CLANG @CFLAGS @CFLAGS_DEMO -c (Join-Path $Root $src) -o $obj
   if ($LASTEXITCODE -ne 0) { throw "编译失败: $src" }
   $Objects += $obj
 }
