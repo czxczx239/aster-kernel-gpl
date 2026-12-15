@@ -25,7 +25,8 @@
 - [x] **用户/内核地址空间隔离**（2026-12-15）：链接脚本 `.user` 独占页；分页默认 Supervisor，仅用户代码页+用户栈区设 User。实测用户态访问内核页 0x109000 触发 #PF（CR2=0x109000, ERR=0x5），证明隔离生效
 - [x] **系统调用参数校验**（2026-12-15）：`is_user_range()` 校验用户指针落在 `.user` 页/用户栈区；SYS_PUTS/SYS_WRITE 越界返回 `-EFAULT`（对齐 Linux `write(2)` 语义，EFAULT=14）。实测传内核地址 0x109000 被拒、返回 -EFAULT、不 panic
 - [x] **多任务轮转调度器 v0.3.3（2026-12-15）**：协作式 round-robin，3 个 Ring0 内核任务各有独立 4KB 栈；`switch_to` 按 OSDev <Context_Switching> 保存/恢复 ESP + callee-saved 寄存器 + EFLAGS（同 Linux 0.01 switch_to 思路）。QEMU 实测 A/B/C 交替、无 panic。-Ring3 构建开关可切回单用户态演示
-- [ ] 抢占式调度（定时器 IRQ0 触发 sched_yield，Modified Priority 调度）—— 当前为协作式，任务须主动 yield
+- [x] **抢占式调度 v0.4.0（2026-12-15）**：定时器 IRQ0 在 EOI 后调用 `sched_on_timer_irq()`，每 30 tick（0.3s）强制切换；切换点在 ISR 栈内，`switch_to` 保存 ESP，切回时 ret 回 irq_dispatch 走完 iret。QEMU 实测单时间片连跑 ~76 tick 后被抢占、三任务交替、无 panic。`-Coop` 开关可切回协作式；`-Ring3` 切回用户态演示
+- [ ] 优先级调度 / 时间片动态计算（当前为固定 0.3s 等权轮转）
 - [ ] 独立每进程页表 / CR3 切换（当前所有任务共享 identity map，无地址空间隔离）
 
 ## v0.4.0 — 设备与文件系统

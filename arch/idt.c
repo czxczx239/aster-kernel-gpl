@@ -16,6 +16,7 @@
 
 #include <idt.h>
 #include <pic.h>
+#include <sched.h>   /* 抢占式调度钩子 */
 
 /* IDT 门描述符 8 字节，位布局依据 OSDev Wiki Interrupt Descriptor Table:
  *   offset(低16) | selector(16) | reserved(8) | type_attr(8) | offset(高16)
@@ -117,4 +118,9 @@ void irq_dispatch(registers_t *regs)
         irq_handlers[irq](regs);
     }
     pic_send_eoi(irq);
+
+    /* 抢占式调度：IRQ0 (timer) 的 EOI 已发出，在这里切到下一任务。
+     * 切换点处于 ISR 栈内，switch_to 保存当前 ESP；被切回时从该 ESP 恢复，
+     * ret 回到 irq_dispatch，正常返回 isr_common_stub 完成 iret。 */
+    if (irq == 0) sched_on_timer_irq();
 }

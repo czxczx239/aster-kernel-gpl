@@ -2,9 +2,11 @@
 # 当没有 i686-elf-gcc 时，用本机 LLVM 工具链构建 freestanding i386 ELF 内核
 # 用法: powershell -ExecutionPolicy Bypass -File build-llvm.ps1 [-Run]
 
-param([switch]$Run, [switch]$Ring3)
+param([switch]$Run, [switch]$Ring3, [switch]$Coop)
 
-if ($Ring3) { $CFLAGS_DEMO = @("-DASTER_RING3_DEMO") } else { $CFLAGS_DEMO = @() }
+if ($Ring3) { $CFLAGS_DEMO = @("-DASTER_RING3_DEMO") }
+elseif ($Coop) { $CFLAGS_DEMO = @("-DASTER_COOP") }
+else { $CFLAGS_DEMO = @() }
 
 $ErrorActionPreference = "Stop"
 $Root  = $PSScriptRoot

@@ -53,4 +53,8 @@ void sched_yield(void);
 void sched_shutdown(void);
 void sched_demo(void);
 
+/* 抢占式钩子：由 IRQ0 (timer) 在 EOI 之后调用。
+ * scheduler 已启动且到达调度周期时，切到下一任务（切换点位于 ISR 栈内）。 */
+void sched_on_timer_irq(void);
+
 #endif
