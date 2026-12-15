@@ -26,6 +26,9 @@
 #define SYS_GETPID 3    /* -> eax=pid */
 #define SYS_EXIT   4    /* ebx=退出码 */
 
+/* Linux errno 兼容：EFAULT(14) = "Bad address"，见 man7 write(2)/intro(3) */
+#define EFAULT 14
+
 /* 初始化 TSS + int 0x80 门 + 启动用户态测试程序 */
 void userland_init(void);
 

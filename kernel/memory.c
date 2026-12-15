@@ -181,6 +181,26 @@ void paging_init(void)
            user_code_page, user_code_end, USER_STACK_LO, USER_STACK_TOP);
 }
 
+/* 用户指针边界校验：范围完全落在 .user 代码页或用户栈区才允许。
+ * 与 paging_init 的 U/S 设置保持一致；防止用户传内核地址读取敏感数据。
+ * 返回 1=合法用户区，0=非法（内核区/越界/溢出）。 */
+int is_user_range(uint32_t addr, uint32_t len)
+{
+    uint32_t user_code_page = ((uint32_t)(uintptr_t)&_user_start) & 0xFFFFF000u;
+    uint32_t user_code_end  = (((uint32_t)(uintptr_t)&_user_end) + 4095u) & 0xFFFFF000u;
+    uint32_t end;
+
+    if (len == 0) return 0;
+    /* 溢出检查：addr+len 回绕则非法 */
+    if (addr > 0xFFFFFFFFu - len) return 0;
+    end = addr + len - 1;   /* 闭区间末端 */
+
+    /* 必须整体落在单一用户区内（不允许跨越两段之间的内核区） */
+    int in_code = (addr >= user_code_page && end < user_code_end);
+    int in_stack = (addr >= USER_STACK_LO && end <= USER_STACK_TOP);
+    return (in_code || in_stack) ? 1 : 0;
+}
+
 /* ============ 3. 内核堆 (fixed-block size-class 分配器) ============
  * 设计依据：OSDev Wiki - Memory Allocation（固定大小分配 + FreeList 池）。
  * 8 个尺寸等级 16/32/64/128/256/512/1024/2048，每级一条空闲链表。

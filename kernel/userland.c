@@ -26,9 +26,11 @@
 #include <printk.h>
 #include <serial.h>
 #include <vga.h>
+#include <memory.h>
 
-/* 隔离有效性验证：定义 USER_ISOLATION_TEST 可让用户程序越界读内核页触发 #PF。
- * 默认关闭；验证方法见 docs/ARCHITECTURE.md。 */
+/* 验证开关（默认关闭，验证方法见 docs/ARCHITECTURE.md）：
+ * - USER_ISOLATION_TEST：用户态越界读内核页 -> #PF（证明地址隔离）
+ * - USER_EFAULT_TEST：用户态传内核地址给 syscall -> -EFAULT（证明参数校验） */
 
 /* ---- TSS (104 字节) ---- */
 typedef struct {
@@ -80,10 +82,32 @@ void userland_init(void)
 void syscall_dispatch(registers_t *regs)
 {
     switch (regs->eax) {
-    case SYS_PUTS:
-        serial_write((const char *)(uintptr_t)regs->ebx);
+    case SYS_PUTS: {
+        /* 边界校验：非法指针返回 -EFAULT，不读内核内存（对齐 Linux write(2)） */
+        const char *s = (const char *)(uintptr_t)regs->ebx;
+        uint32_t len = 0;
+        /* 先验证起始字节在用户区，才敢解引用扫描长度 */
+        if (!is_user_range((uint32_t)regs->ebx, 1)) {
+            printk("[SYSCALL] PUTS %x rejected: -EFAULT\n", (uint32_t)regs->ebx);
+            regs->eax = (uint32_t)-EFAULT;
+            break;
+        }
+        while (s[len] && len < 4096) len++;   /* 限长防止越界扫 */
+        if (!is_user_range((uint32_t)regs->ebx, len + 1)) {
+            regs->eax = (uint32_t)-EFAULT;
+            break;
+        }
+        serial_write(s);
+        regs->eax = len;
         break;
+    }
     case SYS_WRITE:
+        if (!is_user_range((uint32_t)regs->ebx, regs->ecx)) {
+            printk("[SYSCALL] WRITE %x len %d rejected: -EFAULT\n",
+                   (uint32_t)regs->ebx, regs->ecx);
+            regs->eax = (uint32_t)-EFAULT;
+            break;
+        }
         for (uint32_t i = 0; i < regs->ecx; i++)
             serial_putchar((char)((const char *)(uintptr_t)regs->ebx)[i]);
         regs->eax = regs->ecx;
@@ -134,6 +158,16 @@ static void user_program(void)
         :
         :
         : "eax"
+    );
+#endif
+#ifdef USER_EFAULT_TEST
+    /* syscall 边界校验验证：传内核地址给 SYS_PUTS，应返回 -EFAULT 而非读内核。
+     * 预期串口输出 "[SYSCALL] PUTS 109000 rejected: -EFAULT"，且不 panic。 */
+    __asm__ volatile (
+        "int $0x80"
+        :
+        : "a"(SYS_PUTS), "b"(0x109000)
+        : "memory"
     );
 #endif
     /* 退出：ebx=0 */

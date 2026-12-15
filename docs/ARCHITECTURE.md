@@ -63,6 +63,18 @@ PDE 均带 USER 位（否则整目录用户态进不去），权限在 PTE 粒�
 
 > 注：这是**单地址空间内的权限隔离**——内核与用户程序共用一套 identity map，靠 U/S 位分区。真正的**每进程独立地址空间**（独立页目录 + CR3 切换）尚未实现，属于多任务调度的前提，见 ROADMAP。
 
+### 系统调用参数校验（v0.3.1）
+
+系统调用运行在 Ring0，必须假设用户传入的指针可能指向内核区。Linux `write(2)` 手册定义：`EFAULT` = "buf is outside your accessible address space"（errno 14）。本项目对齐该语义：
+
+- `is_user_range(addr, len)`（`kernel/memory.c`）：检查范围完全落在 `.user` 页或用户栈区，含溢出检查，不允许跨段。
+- `SYS_PUTS` / `SYS_WRITE`：先验证指针起始合法才解引用；越界返回 `-EFAULT`（在 `regs->eax`），内核不读取内核区内容。
+- `SYS_PUTS` 扫描字符串长度上限 4096 字节，防止恶意超长串。
+
+**实测**（定义 `USER_EFAULT_TEST`）：用户态传内核地址 `0x109000` 给 SYS_PUTS → 串口打印 `[SYSCALL] PUTS 109000 rejected: -EFAULT`，进程正常退出，无 #PF/panic。
+
+> 局限：这是**基于固定地址范围的粗粒度校验**（适配单进程固定布局）。多任务引入动态地址空间后，需改为按进程页表查询映射；当前仍缺完整的用户内存映射表。
+
 ## 中断子系统
 
 ```

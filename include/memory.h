@@ -28,6 +28,9 @@ uint32_t pmm_free_page_count(void);
 
 /* ---- 32 位分页 (identity map 0-8MB) ---- */
 void paging_init(void);
+/* 用户指针边界校验：addr..addr+len 是否完全落在用户可访问区（.user页/用户栈区）。
+ * 依据 Linux write(2) EFAULT 语义。syscall 用它防止用户传内核地址读取敏感数据。 */
+int  is_user_range(uint32_t addr, uint32_t len);
 
 /* ---- 内核堆 (fixed-block / size-class 分配器) ----
  * 按 2 的幂分 8 个尺寸等级(16..2048)，每级一个空闲链表；
