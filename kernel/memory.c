@@ -159,40 +159,168 @@ void paging_init(void)
     printk("[OK] Paging enabled (identity map 16MB, 4KB pages)\n");
 }
 
-/* ============ 3. 内核堆 (bump allocator) ============ */
-#define HEAP_ALIGN 8
-static uint8_t *heap_brk = 0;
-static uint8_t *heap_end = 0;
-static uint32_t heap_used = 0;
+/* ============ 3. 内核堆 (fixed-block size-class 分配器) ============
+ * 设计依据：OSDev Wiki - Memory Allocation（固定大小分配 + FreeList 池）。
+ * 8 个尺寸等级 16/32/64/128/256/512/1024/2048，每级一条空闲链表。
+ * 缺块时向 PMM 申请一页，切成等大槽挂入对应链表（O(1) 分配/释放）。
+ * 块头 16 字节：magic(4) + size_class(4) + magic2(4) + pad(4)，
+ * 用户指针指向块头之后；kfree 由用户指针反推块头校验并归还。
+ */
+#define NUM_CLASSES  8
+#define BLOCK_MAGIC  0xA5A5BEEFu   /* 用于块有效性 / double-free 检测 */
+#define BLOCK_MAGIC2 0x5A5A2112u
+#define USER_ALIGN   16u
+
+/* 等级 -> 用户区大小（2 的幂，16..2048） */
+static const uint32_t class_size[NUM_CLASSES] = {
+    16, 32, 64, 128, 256, 512, 1024, 2048
+};
+
+/* 每个槽 = 块头 + 用户区，16 字节对齐 */
+typedef struct block_header {
+    uint32_t magic;       /* BLOCK_MAGIC：已分配 / 已释放用 0 标记 */
+    uint32_t class_idx;   /* 所属尺寸等级 */
+    uint32_t magic2;      /* 双重校验 */
+    uint32_t pad;
+} block_header_t;
+
+#define BLOCK_HEADER_SIZE  ((uint32_t)sizeof(block_header_t))   /* = 16 */
+
+/* 空闲链表节点直接复用用户区的前 4/8 字节（此时块已释放，用户数据无效） */
+typedef struct free_node {
+    struct free_node *next;
+} free_node_t;
+
+static free_node_t *free_list[NUM_CLASSES];   /* 每级空闲链表头 */
+static uint32_t heap_used = 0;                /* 当前已分配用户字节 */
+static uint32_t heap_free_bytes = 0;          /* 各空闲链表可用字节 */
+static uint32_t heap_alloc_fail = 0;          /* 分配失败计数（自检用） */
+
+/* 把一个页面切成该等级的多个槽，挂入空闲链表 */
+static void heap_refill(uint32_t c)
+{
+    void *page = pmm_alloc_page();
+    if (!page) return;
+
+    uint32_t slot_size = BLOCK_HEADER_SIZE + class_size[c];
+    /* 槽大小按 16 对齐（块头已 16，class_size 是 16 的倍数） */
+    uint32_t n = PAGE_SIZE / slot_size;
+    uint8_t *base = (uint8_t *)page;
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *slot = base + i * slot_size;
+        block_header_t *h = (block_header_t *)slot;
+        h->magic     = 0;              /* 0 = 空闲 */
+        h->class_idx = c;
+        h->magic2    = 0;
+        free_node_t *node = (free_node_t *)(slot + BLOCK_HEADER_SIZE);
+        node->next = free_list[c];
+        free_list[c] = node;
+        heap_free_bytes += class_size[c];
+    }
+}
+
+/* size -> 尺寸等级索引；超出最大等级返回 -1 */
+static int class_of(uint32_t size)
+{
+    for (uint32_t c = 0; c < NUM_CLASSES; c++)
+        if (size <= class_size[c]) return (int)c;
+    return -1;
+}
 
 void *kmalloc(uint32_t size)
 {
     if (size == 0) size = 1;
-    size = (size + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1);
+    int c = class_of(size);
+    if (c < 0) { heap_alloc_fail++; return (void *)0; }  /* 超大请求暂不支持 */
 
-    if (!heap_brk || (uint32_t)(heap_end - heap_brk) < size) {
-        /* 从 PMM 申请新页扩充堆 */
-        void *p = pmm_alloc_page();
-        if (!p) return (void *)0;
-        if (!heap_brk) {
-            heap_brk = (uint8_t *)p;
-            heap_end = heap_brk + PAGE_SIZE;
-        } else {
-            /* 只在当前页连续时扩展，否则丢弃碎片页（简单实现） */
-            if (heap_end == (uint8_t *)p) {
-                heap_end += PAGE_SIZE;
-            } else {
-                pmm_free_page(p);
-                return (void *)0;   /* 不连续，bump 分配器无法拼接 */
-            }
+    if (!free_list[c]) heap_refill((uint32_t)c);
+    if (!free_list[c]) { heap_alloc_fail++; return (void *)0; }
+
+    free_node_t *node = free_list[c];
+    free_list[c] = node->next;
+    heap_free_bytes -= class_size[c];
+
+    /* 用户指针反推块头，打上已分配标记 */
+    uint8_t *user = (uint8_t *)node;
+    block_header_t *h = (block_header_t *)(user - BLOCK_HEADER_SIZE);
+    h->magic  = BLOCK_MAGIC;
+    h->magic2 = BLOCK_MAGIC2;
+    heap_used += class_size[c];
+    return (void *)user;
+}
+
+void kfree(void *ptr)
+{
+    if (!ptr) return;
+    uint8_t *user = (uint8_t *)ptr;
+    block_header_t *h = (block_header_t *)(user - BLOCK_HEADER_SIZE);
+
+    /* 校验：magic 必须匹配，且等级合法 —— 捕获 double-free / 野指针 */
+    if (h->magic != BLOCK_MAGIC || h->magic2 != BLOCK_MAGIC2) return;
+    uint32_t c = h->class_idx;
+    if (c >= NUM_CLASSES) return;
+
+    h->magic  = 0;      /* 清空标记：再次 free 会被上面的检查挡住 */
+    h->magic2 = 0;
+    if (heap_used >= class_size[c]) heap_used -= class_size[c];
+
+    free_node_t *node = (free_node_t *)user;
+    node->next = free_list[c];
+    free_list[c] = node;
+    heap_free_bytes += class_size[c];
+}
+
+uint32_t kmalloc_used(void)      { return heap_used; }
+uint32_t kmalloc_free_bytes(void) { return heap_free_bytes; }
+
+/* 内核堆自检：分配所有等级 -> 写模式 -> 释放 -> 再分配（验证复用） */
+void kmalloc_selftest(void)
+{
+    void *p[NUM_CLASSES];
+    int ok = 1;
+
+    for (uint32_t c = 0; c < NUM_CLASSES; c++) {
+        p[c] = kmalloc(class_size[c]);
+        if (!p[c]) { ok = 0; break; }
+        /* 写入边界值，验证用户区可写且互不重叠 */
+        ((uint8_t *)p[c])[0] = (uint8_t)(0xA0 + c);
+        ((uint8_t *)p[c])[class_size[c] - 1] = (uint8_t)(0x0A + c);
+    }
+
+    /* 校验写入内容 */
+    for (uint32_t c = 0; c < NUM_CLASSES; c++) {
+        if (!p[c]) break;
+        if (((uint8_t *)p[c])[0] != (uint8_t)(0xA0 + c) ||
+            ((uint8_t *)p[c])[class_size[c] - 1] != (uint8_t)(0x0A + c)) {
+            ok = 0; break;
         }
     }
 
-    void *ret = heap_brk;
-    heap_brk += size;
-    heap_used += size;
-    return ret;
-}
+    uint32_t used_before_free = heap_used;
+    for (uint32_t c = 0; c < NUM_CLASSES; c++) kfree(p[c]);
+    if (heap_used != 0) ok = 0;                       /* 全部释放后应为 0 */
 
-void kfree(void *ptr) { (void)ptr; }   /* bump 分配器不支持单独释放 */
-uint32_t kmalloc_used(void) { return heap_used; }
+    /* 再次分配同样大小 —— 应命中刚归还的空闲链表，不新增 PMM 页 */
+    uint32_t pages_before = pmm_free_page_count();
+    for (uint32_t c = 0; c < NUM_CLASSES; c++) {
+        void *q = kmalloc(class_size[c]);
+        if (!q) { ok = 0; break; }
+        kfree(q);
+    }
+    uint32_t pages_after = pmm_free_page_count();
+
+    /* double-free 检测：释放同一指针两次，第二次应被忽略（used 保持不变） */
+    void *d = kmalloc(32);
+    uint32_t used_after_first = 0;
+    if (d) {
+        kfree(d);
+        used_after_first = heap_used;
+        kfree(d);                                     /* 应被 magic 校验挡住 */
+        if (heap_used != used_after_first) ok = 0;
+    }
+
+    printk("[HEAP] selftest: %s (used_peak=%d B, reuse_pages=%d, fail=%d)\n",
+           ok ? "PASS" : "FAIL", used_before_free,
+           (int)(pages_before - pages_after), heap_alloc_fail);
+}

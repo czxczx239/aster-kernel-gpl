@@ -29,9 +29,15 @@ uint32_t pmm_free_page_count(void);
 /* ---- 32 位分页 (identity map 0-8MB) ---- */
 void paging_init(void);
 
-/* ---- 内核堆 (bump allocator) ---- */
+/* ---- 内核堆 (fixed-block / size-class 分配器) ----
+ * 按 2 的幂分 8 个尺寸等级(16..2048)，每级一个空闲链表；
+ * 缺块时从 PMM 申请一页切成等大槽。块头记录 magic/等级/状态。
+ * 支持真正的 kfree（放回对应链表）与 double-free 检测。
+ */
 void    *kmalloc(uint32_t size);
 void     kfree(void *ptr);
 uint32_t kmalloc_used(void);
+uint32_t kmalloc_free_bytes(void);   /* 各空闲链表中的可用字节总数 */
+void     kmalloc_selftest(void);     /* 分配/写入/释放/再分配自检，打印 PASS/FAIL */
 
 #endif

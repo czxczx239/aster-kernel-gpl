@@ -100,9 +100,13 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
     if (test) {
         printk("[OK] Heap ready: kmalloc(64) = %x, used %d B\n",
                (uint32_t)(uintptr_t)test, kmalloc_used());
+        kfree(test);
+        printk("[OK] kfree() returned block to pool (used %d B)\n",
+               kmalloc_used());
     } else {
         printk("[WARN] Heap allocation failed\n");
     }
+    kmalloc_selftest();
 
     /* 5. PIT 定时器 100Hz (IRQ0) */
     pit_init(100);
