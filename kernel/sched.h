@@ -42,6 +42,8 @@ typedef struct task {
     uint32_t state;
     const char *name;
     task_entry_t entry;
+    uint32_t pd_phys;      /* 本任务页目录物理地址（CR3），0=共享内核目录 */
+    void *private_page;    /* 本任务私有物理页，映射到 TASK_PRIVATE_VADDR */
     struct task *next;     /* 单循环链表，实现 round-robin */
 } task_t;
 

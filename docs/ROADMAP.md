@@ -27,7 +27,9 @@
 - [x] **多任务轮转调度器 v0.3.3（2026-12-15）**：协作式 round-robin，3 个 Ring0 内核任务各有独立 4KB 栈；`switch_to` 按 OSDev <Context_Switching> 保存/恢复 ESP + callee-saved 寄存器 + EFLAGS（同 Linux 0.01 switch_to 思路）。QEMU 实测 A/B/C 交替、无 panic。-Ring3 构建开关可切回单用户态演示
 - [x] **抢占式调度 v0.4.0（2026-12-15）**：定时器 IRQ0 在 EOI 后调用 `sched_on_timer_irq()`，每 30 tick（0.3s）强制切换；切换点在 ISR 栈内，`switch_to` 保存 ESP，切回时 ret 回 irq_dispatch 走完 iret。QEMU 实测单时间片连跑 ~76 tick 后被抢占、三任务交替、无 panic。`-Coop` 开关可切回协作式；`-Ring3` 切回用户态演示
 - [ ] 优先级调度 / 时间片动态计算（当前为固定 0.3s 等权轮转）
-- [ ] 独立每进程页表 / CR3 切换（当前所有任务共享 identity map，无地址空间隔离）
+- [x] **每进程独立地址空间 v0.4.1（2026-12-15）**：每个任务独立页目录（共享内核低16MB identity map + 私有页映射到统一虚拟地址 0x1000000 的不同物理页），切换时写 CR3；依据 OSDev/Paging + 用户提供的《每进程页表实现资料.md》。QEMU 实测三任务各读到自己的 A0000001/2/3、MISMATCH=0、无 panic。修过一个真 bug：私有页虚拟地址初用 0x400000（pd[1]，共享 identity map）导致互相覆盖，改为 0x1000000（pd[4]）后隔离生效
+- [ ] Higher-half 内核（3:1 划分，内核映射到高 1GB）—— 当前内核仍在低地址 identity map
+- [ ] 真正的用户态进程用独立页表（当前每进程页表用于 Ring0 内核任务演示）
 
 ## v0.4.0 — 设备与文件系统
 

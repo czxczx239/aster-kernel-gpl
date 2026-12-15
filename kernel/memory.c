@@ -181,6 +181,46 @@ void paging_init(void)
            user_code_page, user_code_end, USER_STACK_LO, USER_STACK_TOP);
 }
 
+/* ---- 每进程独立页目录 ----
+ * 最多 4 个任务，各自一份页目录（4KB 对齐）。
+ * 前 4 个 PDE 指向全局共享的 page_table[0..3]（低 16MB identity map，内核 Supervisor），
+ * 这样切换 CR3 后内核代码/数据/ISR 栈仍处处有效（栈在低 1MB）。
+ * 第 5 个 PDE (index 4 -> 虚拟 4MB) 指向该任务独立页表，
+ * 其 PTE[0] 把 TASK_PRIVATE_VADDR 映射到该任务的私有物理页。 */
+#define MAX_TASK_DIRS 4
+static uint32_t task_page_dirs[MAX_TASK_DIRS][PD_ENTRIES] __attribute__((aligned(4096)));
+static uint32_t task_private_pt[MAX_TASK_DIRS][PT_ENTRIES] __attribute__((aligned(4096)));
+static uint32_t task_dir_count = 0;
+
+uint32_t paging_create_task_dir(void *private_phys)
+{
+    uint32_t slot = task_dir_count++;
+    if (slot >= MAX_TASK_DIRS) slot = MAX_TASK_DIRS - 1;
+
+    uint32_t *pd = task_page_dirs[slot];
+    uint32_t *pt = task_private_pt[slot];
+    uint32_t i;
+
+    for (i = 0; i < PD_ENTRIES; i++) pd[i] = 0;
+    /* 共享内核低 16MB 的 4 个页表（Supervisor 权限由全局 page_table 的 PTE 决定） */
+    for (i = 0; i < 4; i++)
+        pd[i] = (uint32_t)(uintptr_t)&page_table[i][0] | PAGE_PRESENT | PAGE_RW;
+
+    /* 私有页表：PTE[0] -> 私有物理页，Supervisor 可读写 */
+    for (i = 0; i < PT_ENTRIES; i++) pt[i] = 0;
+    pt[0] = ((uint32_t)(uintptr_t)private_phys & 0xFFFFF000u) | PAGE_PRESENT | PAGE_RW;
+
+    /* PDE[4] 覆盖虚拟地址 16MB..20MB（起点即 TASK_PRIVATE_VADDR），指向该任务私有页表 */
+    pd[4] = (uint32_t)(uintptr_t)&pt[0] | PAGE_PRESENT | PAGE_RW;
+
+    return (uint32_t)(uintptr_t)pd;
+}
+
+void paging_switch_dir(uint32_t pd_phys)
+{
+    __asm__ volatile ("mov %0, %%cr3" :: "r"(pd_phys));
+}
+
 /* 用户指针边界校验：范围完全落在 .user 代码页或用户栈区才允许。
  * 与 paging_init 的 U/S 设置保持一致；防止用户传内核地址读取敏感数据。
  * 返回 1=合法用户区，0=非法（内核区/越界/溢出）。 */

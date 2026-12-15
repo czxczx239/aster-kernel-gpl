@@ -21,6 +21,7 @@
  */
 #include <sched.h>
 #include <printk.h>
+#include <memory.h>
 
 extern void switch_to(uint32_t *old_esp, uint32_t new_esp);
 extern void jump_to_task(uint32_t new_esp);
@@ -86,6 +87,21 @@ int sched_create(const char *name, task_entry_t entry)
     tasks[slot].entry  = entry;
     tasks[slot].esp    = make_initial_stack(slot, task_trampoline);
 
+    /* 每进程独立地址空间：分配私有物理页 + 建独立页目录 */
+    void *priv = pmm_alloc_page();
+    tasks[slot].private_page = priv;
+    tasks[slot].pd_phys = priv ? paging_create_task_dir(priv) : 0;
+    if (priv) {
+        /* 在私有页写入本任务标记（通过 TASK_PRIVATE_VADDR 映射访问） */
+        volatile uint32_t *p = (volatile uint32_t *)TASK_PRIVATE_VADDR;
+        /* 注意：此刻 CR3 仍是内核目录，需临时切到本任务目录才能写到它的私有页 */
+        uint32_t save_cr3;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(save_cr3));
+        paging_switch_dir(tasks[slot].pd_phys);
+        *p = 0xA0000000u | tasks[slot].pid;   /* 标记：A0000001 / 2 / 3 */
+        paging_switch_dir(save_cr3);
+    }
+
     /* 插入循环链表尾部；current_task 为 0 时本任务自环 */
     if (current_task == 0) {
         tasks[slot].next = &tasks[slot];
@@ -112,6 +128,12 @@ void sched_yield(void)
     if (next == old) return;            /* 没有其它可运行任务 */
     if (next->state != TASK_RUNNABLE) return;
     current_task = next;
+
+    /* 切地址空间：加载新任务的页目录（CR3 物理地址）。
+     * 因所有任务页目录共享低 16MB 内核映射，切换后 ISR 栈/内核代码仍有效；
+     * MOV to CR3 使非 Global TLB 项失效，私有页映射随即生效（OSDev/Paging）。 */
+    if (next->pd_phys) paging_switch_dir(next->pd_phys);
+
     switch_to(&old->esp, next->esp);
 }
 
@@ -132,9 +154,14 @@ static volatile int use_preempt = 1;   /* 默认：IRQ0 抢占式 */
 
 static void task_body(const char *tag, uint32_t pid, volatile uint32_t *counter)
 {
+    /* 从 TASK_PRIVATE_VADDR 读本任务私有页标记；
+     * 若页表隔离+CR3 切换正确，每个任务都应读到自己写的 0xA000000{1,2,3}。 */
+    volatile uint32_t *priv = (volatile uint32_t *)TASK_PRIVATE_VADDR;
     for (;;) {
         (*counter)++;
-        printk("[TASK %s] pid=%d tick=%d\n", tag, pid, *counter);
+        uint32_t seen = *priv;
+        printk("[TASK %s] pid=%d tick=%d priv=%x %s\n", tag, pid, *counter,
+               seen, (seen == (0xA0000000u | pid)) ? "OK" : "MISMATCH");
         for (volatile uint32_t d = 0; d < 500000; d++) { }  /* 延时，放大交替效果 */
         if (!use_preempt) sched_yield();                    /* 协作式才主动让出 */
     }
@@ -177,6 +204,8 @@ void sched_demo(void)
 #endif
 
     /* 单向切入第一个任务栈（不保存返回点，演示不再回到原内核执行流） */
+    /* 先切到第一个任务的页目录：此后私有页映射才对应它自己 */
+    if (current_task->pd_phys) paging_switch_dir(current_task->pd_phys);
     jump_to_task(current_task->esp);
     for (;;) sched_yield();   /* 不可达，仅满足编译器 */
 }

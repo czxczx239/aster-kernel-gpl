@@ -26,8 +26,22 @@ void    *pmm_alloc_page(void);
 void     pmm_free_page(void *page);
 uint32_t pmm_free_page_count(void);
 
-/* ---- 32 位分页 (identity map 0-8MB) ---- */
+/* ---- 32 位分页 (identity map 0-16MB) ---- */
 void paging_init(void);
+
+/* ---- 每进程独立地址空间（v0.4.1）----
+ * 每个任务一个独立页目录：共享内核低 16MB identity map（Supervisor），
+ * 并把一个"私有页"映射到所有任务相同的虚拟地址 TASK_PRIVATE_VADDR，
+ * 但指向不同物理页 —— 以此证明切换 CR3 后地址空间相互隔离。
+ * 依据 OSDev Wiki/Paging：CR3 存页目录物理地址，PDE/PTE 的 P/RW/US 位，
+ * MOV to CR3 使非 Global 的 TLB 项失效。
+ */
+/* 注意：pd[i] 覆盖 i*4MB。低 16MB identity map 用 pd[0..3]，
+ * 故私有页虚拟地址必须是 pd[4] 的起点 0x1000000 (16MB)。
+ * 曾误用 0x400000（是 pd[1]，落在共享 identity map 内）导致各任务互相覆盖。 */
+#define TASK_PRIVATE_VADDR  0x1000000u  /* 16MB，PD[4] 起点，低16MB identity map 之外 */
+uint32_t paging_create_task_dir(void *private_phys);  /* 返回新页目录物理地址 */
+void     paging_switch_dir(uint32_t pd_phys);          /* 写 CR3 切地址空间 */
 /* 用户指针边界校验：addr..addr+len 是否完全落在用户可访问区（.user页/用户栈区）。
  * 依据 Linux write(2) EFAULT 语义。syscall 用它防止用户传内核地址读取敏感数据。 */
 int  is_user_range(uint32_t addr, uint32_t len);
