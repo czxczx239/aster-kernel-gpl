@@ -63,6 +63,11 @@ void exception_dispatch(registers_t *regs)
            regs->int_no < 32 ? exception_messages[regs->int_no] : "Unknown");
     printk("  EIP=0x%x  CS=0x%x  EFLAGS=0x%x  ERR=0x%x\n",
            regs->eip, regs->cs, regs->eflags, regs->err_code);
+    if (regs->int_no == 14) {
+        uint32_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        printk("  #PF fault address (CR2)=0x%x\n", cr2);
+    }
     printk_set_color(VGA_LIGHT_GRAY, VGA_BLACK);
 
     /* 内核异常不可恢复，停机 */

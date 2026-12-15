@@ -15,14 +15,15 @@
 
 - [x] 解析 Multiboot 内存映射，建立物理页帧分配器（bitmap，128MB 上限）
 - [x] 启用分页（4KB 页，identity map 低 16MB；尚未映射内核到高位）
-- [x] 实现 kmalloc（bump allocator，基于页帧分配器）；kfree 为空实现（bump 不支持单独释放）
-- [ ] 后续：内核高位映射（higher half）、真正的 kfree（freelist/slab）
+- [x] 真正的 kfree：fixed-block size-class 分配器（8 级 16~2048B + 空闲链表 + 块头 magic 校验 + double-free 检测），`kmalloc_selftest()` 实测 PASS（2026-12-15）
+- [ ] 后续：内核高位映射（higher half）
 
 ## v0.3.0 — 进程与调度
 
 - [x] TSS 加载（`ltr`），Ring3→Ring0 中断栈切换（SS0/ESP0）
 - [x] 用户态（Ring 3）与系统调用（int 0x80, DPL=3 门）：4 个调用 write/puts/getpid/exit，实测用户程序在 Ring3 运行并成功陷入内核
-- [ ] 多任务轮转调度器
+- [x] **用户/内核地址空间隔离**（2026-12-15）：链接脚本 `.user` 独占页；分页默认 Supervisor，仅用户代码页+用户栈区设 User。实测用户态访问内核页 0x109000 触发 #PF（CR2=0x109000, ERR=0x5），证明隔离生效
+- [ ] 多任务轮转调度器（当前单进程，无 CR3 切换/独立地址空间 per-process）
 - [ ] 系统调用参数校验与用户内存边界检查（当前简化版未做）
 
 ## v0.4.0 — 设备与文件系统

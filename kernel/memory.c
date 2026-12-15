@@ -117,12 +117,24 @@ void pmm_free_page(void *page)
 
 uint32_t pmm_free_page_count(void) { return pmm_free_pages; }
 
-/* ============ 2. 32 位分页 ============ */
+/* ============ 2. 32 位分页（含用户/内核权限隔离） ============
+ * 低 16MB identity map。默认每个 4KB 页为 Supervisor（U/S=0），
+ * 内核代码/数据/栈/堆受到硬件保护；仅以下页设为 User（U/S=1）：
+ *   - .user 段独占页（用户态测试程序代码+数据）
+ *   - 用户栈页 0x90000
+ * 依据 OSDev Wiki/Paging：PDE 与 PTE 的 U/S 必须同时为 1 用户态才可访问。
+ */
 #define PD_ENTRIES 1024
 #define PT_ENTRIES 1024
 #define PAGE_PRESENT 0x1
 #define PAGE_RW      0x2
-#define PAGE_USER    0x4   /* U/S 位：简化版让低 16MB 用户可访问 */
+#define PAGE_USER    0x4
+
+extern uint32_t _user_start;    /* linker.ld: .user 段起止 */
+extern uint32_t _user_end;
+/* 用户栈区：栈从 0x90000 向下增长，预留连续 4 页(16KB)供其使用 */
+#define USER_STACK_TOP  0x90000u
+#define USER_STACK_LO   0x8d000u
 
 /* 页目录和页表必须 4096 字节对齐 */
 static uint32_t page_directory[PD_ENTRIES] __attribute__((aligned(4096)));
@@ -132,16 +144,25 @@ void paging_init(void)
 {
     uint32_t i, t;
 
+    /* 用户区页帧号（按 4KB 对齐） */
+    uint32_t user_code_page = ((uint32_t)(uintptr_t)&_user_start) & 0xFFFFF000u;
+    uint32_t user_code_end  = (((uint32_t)(uintptr_t)&_user_end) + 4095u) & 0xFFFFF000u;
+
     /* 清空页目录 */
     for (i = 0; i < PD_ENTRIES; i++) page_directory[i] = 0;
 
-    /* identity map 物理内存前 16MB：虚拟地址 == 物理地址 */
+    /* identity map 前 16MB；逐页设置 U/S 权限 */
     for (t = 0; t < 4; t++) {
         for (i = 0; i < PT_ENTRIES; i++) {
             uint32_t phys = (t * PT_ENTRIES + i) * PAGE_SIZE;
-            page_table[t][i] = phys | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+            uint32_t flags = PAGE_PRESENT | PAGE_RW;   /* 默认 Supervisor */
+            /* 用户代码页 + 用户栈区(向下增长)开放 User 访问 */
+            if ((phys >= user_code_page && phys < user_code_end) ||
+                (phys >= USER_STACK_LO && phys <= USER_STACK_TOP))
+                flags |= PAGE_USER;
+            page_table[t][i] = phys | flags;
         }
-        /* PDE 指向页表物理地址（identity map 下虚拟地址即物理地址） */
+        /* PDE 带 USER 位：否则该目录覆盖的所有页用户态都进不去 */
         uint32_t pt_phys = (uint32_t)(uintptr_t)&page_table[t][0];
         page_directory[t] = pt_phys | PAGE_PRESENT | PAGE_RW | PAGE_USER;
     }
@@ -156,7 +177,8 @@ void paging_init(void)
     cr0 |= 0x80000001;
     __asm__ volatile ("mov %0, %%cr0" :: "r"(cr0));
 
-    printk("[OK] Paging enabled (identity map 16MB, 4KB pages)\n");
+    printk("[OK] Paging + isolation enabled (kernel Supervisor, user code %x-%x, stack %x-%x)\n",
+           user_code_page, user_code_end, USER_STACK_LO, USER_STACK_TOP);
 }
 
 /* ============ 3. 内核堆 (fixed-block size-class 分配器) ============

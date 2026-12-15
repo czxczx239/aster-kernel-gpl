@@ -27,6 +27,9 @@
 #include <serial.h>
 #include <vga.h>
 
+/* 隔离有效性验证：定义 USER_ISOLATION_TEST 可让用户程序越界读内核页触发 #PF。
+ * 默认关闭；验证方法见 docs/ARCHITECTURE.md。 */
+
 /* ---- TSS (104 字节) ---- */
 typedef struct {
     uint32_t link;
@@ -99,16 +102,23 @@ void syscall_dispatch(registers_t *regs)
     }
 }
 
-/* ---- 用户态测试程序（编译进内核映像，但以 Ring3 运行） ---- */
-static const char user_msg[] = "Hello from Ring 3 user mode!\n";
-
+/* ---- 用户态测试程序 ----
+ * 放在独立的 .user 段（链接脚本 4KB 对齐），由分页设为 User 权限。
+ * 用户程序以 Ring3 执行该页代码，只能访问 .user 页与用户栈页；
+ * 触碰内核页（Supervisor）会触发 #PF，实现硬件级地址隔离。
+ * 注意：user_program 内不得引用内核全局变量/函数，只能通过 int 0x80 陷入内核。
+ */
+__attribute__((section(".user")))
 static void user_program(void)
 {
+    /* 字符串放用户栈（局部数组），避免与函数共享 .user section 的类型冲突 */
+    char msg[] = "Hello from Ring 3 user mode!\n";
+
     /* 全部是普通用户指令：通过 int 0x80 请求内核服务 */
     __asm__ volatile (
         "int $0x80"
         :
-        : "a"(SYS_PUTS), "b"(user_msg)
+        : "a"(SYS_PUTS), "b"(msg)
         : "memory"
     );
     __asm__ volatile (
@@ -116,6 +126,16 @@ static void user_program(void)
         :
         : "a"(SYS_GETPID)
     );
+#ifdef USER_ISOLATION_TEST
+    /* 隔离验证：用户态直接读内核数据页(0x109000, Supervisor)应触发 #PF。
+     * 已实测：CR2=0x109000, ERR=0x5（用户态读保护违规），证明隔离生效。 */
+    __asm__ volatile (
+        "mov 0x109000, %%eax"
+        :
+        :
+        : "eax"
+    );
+#endif
     /* 退出：ebx=0 */
     __asm__ volatile (
         "int $0x80"

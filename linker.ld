@@ -23,6 +23,14 @@ SECTIONS
         *(.data .data.*)
     }
 
+    /* 用户态测试程序独占一个 4KB 页，便于分页时单独设为 User 权限 */
+    .user : ALIGN(4K)
+    {
+        _user_start = .;
+        *(.user .user.*)
+        _user_end = .;
+    }
+
     .bss : ALIGN(4K)
     {
         *(COMMON)
