@@ -32,6 +32,12 @@
 /* 初始化 TSS + int 0x80 门 + 启动用户态测试程序 */
 void userland_init(void);
 
+/* 更新 TSS.esp0：Ring3 任务被中断时 CPU 用它切换到该任务自己的内核栈 */
+void tss_set_kernel_stack(uint32_t esp0);
+
+/* 用户态进程入口（位于 .user 段，Ring3 执行）；tag 通过用户栈参数传入 */
+void user_program(uint32_t tag);
+
 /* 由 isr128 调用 */
 void syscall_dispatch(registers_t *regs);
 

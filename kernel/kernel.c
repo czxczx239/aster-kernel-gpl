@@ -133,10 +133,11 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
 
     userland_start();           /* 进入 Ring3，测试程序结束后返回点之后不可达 */
 #else
-    /* 7b. 多任务轮转调度器演示（协作式，3 个 Ring0 任务）
-     * 独立栈 + switch_to 保存/恢复 ESP，交替打印各自的 tick。 */
+    /* 7b. 多任务调度器：2 个 Ring0 内核任务 + 2 个 Ring3 用户进程
+     * 每个任务独立页目录(CR3) + 独立内核栈；用户进程另有独立用户栈页。 */
+    userland_init();             /* TSS + int 0x80 门（用户进程需要系统调用） */
     __asm__ volatile ("sti");
-    sched_demo();               /* 单向切入任务栈，不返回 */
+    sched_demo();                /* 单向切入任务栈，不返回 */
 #endif
 
     printk("\nSystem ready. Type to echo. Time shown top-right.\n\n");

@@ -22,9 +22,11 @@
 #include <sched.h>
 #include <printk.h>
 #include <memory.h>
+#include <userland.h>   /* tss_set_kernel_stack() / user_program() */
 
 extern void switch_to(uint32_t *old_esp, uint32_t new_esp);
 extern void jump_to_task(uint32_t new_esp);
+extern void jump_to_user(uint32_t code, uint32_t stack);
 
 /* 任务控制块静态数组 + 每任务独立内核栈（16 字节对齐供 SSE 安全） */
 static task_t tasks[SCHED_MAX_TASKS];
@@ -86,11 +88,13 @@ int sched_create(const char *name, task_entry_t entry)
     tasks[slot].name   = name;
     tasks[slot].entry  = entry;
     tasks[slot].esp    = make_initial_stack(slot, task_trampoline);
+    tasks[slot].kstack_top = (uint32_t)(uintptr_t)&task_stacks[slot][TASK_STACK_SIZE] & ~0xFu;
+    tasks[slot].is_user = 0;
 
     /* 每进程独立地址空间：分配私有物理页 + 建独立页目录 */
     void *priv = pmm_alloc_page();
     tasks[slot].private_page = priv;
-    tasks[slot].pd_phys = priv ? paging_create_task_dir(priv) : 0;
+    tasks[slot].pd_phys = priv ? paging_create_task_dir(priv, 0) : 0;
     if (priv) {
         /* 在私有页写入本任务标记（通过 TASK_PRIVATE_VADDR 映射访问） */
         volatile uint32_t *p = (volatile uint32_t *)TASK_PRIVATE_VADDR;
@@ -116,6 +120,61 @@ int sched_create(const char *name, task_entry_t entry)
     return (int)tasks[slot].pid;
 }
 
+/* 用户态任务 trampoline：以 iret 进入 Ring3。
+ * 进入前把用户栈铺成"一次 call 之后"的布局：[ESP]=伪返回地址，[ESP+4]=参数 tag。 */
+static void user_task_trampoline(void)
+{
+    task_t *t = current_task;
+    *(volatile uint32_t *)t->user_stack = 0;                 /* 伪返回地址 */
+    *(volatile uint32_t *)(t->user_stack + 4) = t->user_tag; /* 第 1 个参数 */
+    /* iret 进用户态：CS/SS/EFLAGS/EIP/ESP 由 jump_to_user 构造 */
+    jump_to_user(t->user_code, t->user_stack);
+    for (;;) { }
+}
+
+/* 创建用户态任务：独立页目录(CR3) + 独立用户栈物理页 */
+int sched_create_user(const char *name, uint32_t code, uint32_t user_stack, uint32_t tag)
+{
+    if (task_count >= SCHED_MAX_TASKS) return -1;
+    uint32_t slot = task_count;
+    tasks[slot].pid     = slot + 1;
+    tasks[slot].state   = TASK_RUNNABLE;
+    tasks[slot].name    = name;
+    tasks[slot].entry   = 0;
+    tasks[slot].is_user = 1;
+    tasks[slot].user_code  = code;
+    tasks[slot].user_stack = user_stack;
+    tasks[slot].user_tag   = tag;
+    tasks[slot].kstack_top = (uint32_t)(uintptr_t)&task_stacks[slot][TASK_STACK_SIZE] & ~0xFu;
+    tasks[slot].esp     = make_initial_stack(slot, user_task_trampoline);
+
+    void *priv   = pmm_alloc_page();
+    void *ustack = pmm_alloc_page();
+    tasks[slot].private_page     = priv;
+    tasks[slot].user_stack_phys  = ustack;
+    tasks[slot].pd_phys = (priv && ustack) ? paging_create_task_dir(priv, ustack) : 0;
+
+    /* 插入循环链表尾部 */
+    if (current_task == 0) {
+        tasks[slot].next = &tasks[slot];
+        current_task = &tasks[slot];
+    } else {
+        task_t *p = current_task;
+        while (p->next != current_task) p = p->next;
+        p->next = &tasks[slot];
+        tasks[slot].next = current_task;
+    }
+    task_count++;
+    return (int)tasks[slot].pid;
+}
+
+task_t *sched_task_by_pid(uint32_t pid)
+{
+    for (uint32_t i = 0; i < task_count; i++)
+        if (tasks[i].pid == pid) return &tasks[i];
+    return 0;
+}
+
 /* 轮转：找到下一个 RUNNABLE 任务，切换过去；跳过 DEAD/UNUSED */
 void sched_yield(void)
 {
@@ -128,6 +187,9 @@ void sched_yield(void)
     if (next == old) return;            /* 没有其它可运行任务 */
     if (next->state != TASK_RUNNABLE) return;
     current_task = next;
+
+    /* 切到新任务前更新 TSS.esp0：Ring3 任务被中断时 CPU 用它取该任务的内核栈 */
+    tss_set_kernel_stack(next->kstack_top);
 
     /* 切地址空间：加载新任务的页目录（CR3 物理地址）。
      * 因所有任务页目录共享低 16MB 内核映射，切换后 ISR 栈/内核代码仍有效；
@@ -167,7 +229,47 @@ static void task_body(const char *tag, uint32_t pid, volatile uint32_t *counter)
     }
 }
 
-static void task_a(void) { static volatile uint32_t c = 0; task_body("A", 1, &c); }
+/* 隔离验证：等两个用户进程退出后，分别切到它们的页目录，读同一个虚拟地址。
+ * 同一 VA 在两个进程里读到不同的值 => 地址空间确实互相独立。 */
+static int verify_user_isolation(void)
+{
+    task_t *u1 = sched_task_by_pid(3);
+    task_t *u2 = sched_task_by_pid(4);
+    if (!u1 || !u2 || !u1->pd_phys || !u2->pd_phys) return 0;
+    if (u1->state != TASK_DEAD || u2->state != TASK_DEAD) return 0;
+
+    uint32_t save_cr3;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(save_cr3));
+    paging_switch_dir(u1->pd_phys);
+    uint32_t m1 = *(volatile uint32_t *)USER_DATA_VADDR;
+    paging_switch_dir(u2->pd_phys);
+    uint32_t m2 = *(volatile uint32_t *)USER_DATA_VADDR;
+    paging_switch_dir(save_cr3);
+
+    printk("[VERIFY] same VA %x -> U1(pid3)=%x U2(pid4)=%x : %s\n",
+           USER_DATA_VADDR, m1, m2,
+           (m1 != m2 && (m1 & 0xFF) == 1 && (m2 & 0xFF) == 2) ? "ISOLATED OK" : "FAIL");
+    printk("[VERIFY] user stack phys: U1=%x U2=%x (distinct=%s)\n",
+           (uint32_t)(uintptr_t)u1->user_stack_phys,
+           (uint32_t)(uintptr_t)u2->user_stack_phys,
+           (u1->user_stack_phys != u2->user_stack_phys) ? "YES" : "NO");
+    return 1;
+}
+
+static void task_a(void)
+{
+    static volatile uint32_t c = 0;
+    static int verified = 0;
+    volatile uint32_t *priv = (volatile uint32_t *)TASK_PRIVATE_VADDR;
+    for (;;) {
+        c++;
+        if (!verified) verified = verify_user_isolation();
+        uint32_t seen = *priv;
+        printk("[TASK A] pid=%d tick=%d priv=%x %s\n", 1, c, seen,
+               (seen == (0xA0000000u | 1)) ? "OK" : "MISMATCH");
+        for (volatile uint32_t d = 0; d < 500000; d++) { }
+    }
+}
 static void task_b(void) { static volatile uint32_t c = 0; task_body("B", 2, &c); }
 static void task_c(void) { static volatile uint32_t c = 0; task_body("C", 3, &c); }
 
@@ -196,11 +298,17 @@ void sched_demo(void)
     printk("[OK] Scheduler: round-robin ready (max %d tasks)\n", SCHED_MAX_TASKS);
     sched_create("A", task_a);
     sched_create("B", task_b);
-    sched_create("C", task_c);
+    /* 两个 Ring3 用户进程：各自独立的用户栈物理页 + 独立页目录，
+     * 但映射到同一虚拟地址 USER_STACK_VADDR —— 用于验证地址空间隔离 */
+    /* 用户栈顶：ESP 本身占 4B，返回地址槽 [ESP+0]、参数槽 [ESP+4] 也必须在
+     * 映射页内，故留 8B 边距（否则会写穿到相邻未映射页 -> #PF） */
+    uint32_t ustack_top = USER_STACK_VADDR + USER_STACK_SIZE - 8;
+    sched_create_user("U1", (uint32_t)(uintptr_t)user_program, ustack_top, 1);
+    sched_create_user("U2", (uint32_t)(uintptr_t)user_program, ustack_top, 2);
 #ifdef ASTER_COOP
-    printk("[OK] 3 tasks created, entering COOPERATIVE round-robin...\n");
+    printk("[OK] 4 tasks created (2 Ring0 + 2 Ring3 user procs), entering COOPERATIVE round-robin...\n");
 #else
-    printk("[OK] 3 tasks created, PREEMPTIVE round-robin (IRQ0, 0.3s slice)...\n");
+    printk("[OK] 4 tasks created (2 Ring0 + 2 Ring3 user procs), PREEMPTIVE round-robin (IRQ0, 0.3s slice)...\n");
 #endif
 
     /* 单向切入第一个任务栈（不保存返回点，演示不再回到原内核执行流） */

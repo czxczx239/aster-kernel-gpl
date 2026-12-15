@@ -27,6 +27,7 @@
 #include <serial.h>
 #include <vga.h>
 #include <memory.h>
+#include <sched.h>
 
 /* 验证开关（默认关闭，验证方法见 docs/ARCHITECTURE.md）：
  * - USER_ISOLATION_TEST：用户态越界读内核页 -> #PF（证明地址隔离）
@@ -57,10 +58,16 @@ extern void isr128(void);
 extern uint32_t _stack_top;   /* 内核栈顶，用作 Ring0 中断栈 */
 
 /* 用户态测试程序：直接调用 int 0x80，全部为 Ring3 指令（不碰内核地址） */
-static void user_program(void);
+void user_program(uint32_t tag);
 static void user_program_end(void);
 
 static uint32_t current_pid = 1;
+
+/* 更新 TSS.esp0（每个用户态任务切换时调用） */
+void tss_set_kernel_stack(uint32_t esp0)
+{
+    tss.esp0 = esp0;
+}
 
 void userland_init(void)
 {
@@ -113,12 +120,18 @@ void syscall_dispatch(registers_t *regs)
         regs->eax = regs->ecx;
         break;
     case SYS_GETPID:
-        regs->eax = current_pid;
+        regs->eax = current_task ? current_task->pid : current_pid;
         break;
     case SYS_EXIT:
+        regs->eax = 0;
         printk("\n[USER] Process exited with code %d\n", regs->ebx);
+        if (current_task && current_task->is_user) {
+            /* 用户进程退出：标记 DEAD 并让出，由调度器切到下一个任务 */
+            current_task->state = TASK_DEAD;
+            sched_yield();
+            for (;;) { __asm__ volatile ("hlt"); }
+        }
         serial_write("[USER] back in kernel.\n");
-        /* 简化：这里直接ilers；实际应调度下一进程 */
         for (;;) { __asm__ volatile ("hlt"); }
     default:
         regs->eax = (uint32_t)-1;
@@ -133,10 +146,16 @@ void syscall_dispatch(registers_t *regs)
  * 注意：user_program 内不得引用内核全局变量/函数，只能通过 int 0x80 陷入内核。
  */
 __attribute__((section(".user")))
-static void user_program(void)
+void user_program(uint32_t tag)
 {
     /* 字符串放用户栈（局部数组），避免与函数共享 .user section 的类型冲突 */
     char msg[] = "Hello from Ring 3 user mode!\n";
+
+#ifdef ASTER_USERPROC
+    /* 写入本进程自己的用户数据槽：同一虚拟地址 USER_DATA_VADDR，
+     * 但各进程映射到不同物理页 —— 用于验证地址空间隔离 */
+    *(volatile uint32_t *)USER_DATA_VADDR = 0xC0DE0000u | tag;
+#endif
 
     /* 全部是普通用户指令：通过 int 0x80 请求内核服务 */
     __asm__ volatile (

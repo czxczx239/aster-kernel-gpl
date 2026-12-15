@@ -5,8 +5,8 @@
 param([switch]$Run, [switch]$Ring3, [switch]$Coop)
 
 if ($Ring3) { $CFLAGS_DEMO = @("-DASTER_RING3_DEMO") }
-elseif ($Coop) { $CFLAGS_DEMO = @("-DASTER_COOP") }
-else { $CFLAGS_DEMO = @() }
+elseif ($Coop) { $CFLAGS_DEMO = @("-DASTER_COOP", "-DASTER_USERPROC") }
+else { $CFLAGS_DEMO = @("-DASTER_USERPROC") }
 
 $ErrorActionPreference = "Stop"
 $Root  = $PSScriptRoot

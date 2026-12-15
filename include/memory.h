@@ -40,7 +40,16 @@ void paging_init(void);
  * 故私有页虚拟地址必须是 pd[4] 的起点 0x1000000 (16MB)。
  * 曾误用 0x400000（是 pd[1]，落在共享 identity map 内）导致各任务互相覆盖。 */
 #define TASK_PRIVATE_VADDR  0x1000000u  /* 16MB，PD[4] 起点，低16MB identity map 之外 */
-uint32_t paging_create_task_dir(void *private_phys);  /* 返回新页目录物理地址 */
+
+/* 用户态栈：每个用户进程把各自的物理页映射到同一虚拟地址 USER_STACK_VADDR，
+ * 从而实现用户栈隔离。位于 PD[4] 内，PTE 索引 = (0x1010000-0x1000000)/4096 = 16。 */
+#define USER_STACK_VADDR     0x1010000u
+#define USER_STACK_PTE_IDX   16
+#define USER_STACK_SIZE      4096u
+/* 用户数据槽：同样映射到各进程自己的物理页，用于演示"同一 VA 不同值"的隔离效果 */
+#define USER_DATA_VADDR      0x1010100u
+
+uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys);  /* 返回新页目录物理地址 */
 void     paging_switch_dir(uint32_t pd_phys);          /* 写 CR3 切地址空间 */
 /* 用户指针边界校验：addr..addr+len 是否完全落在用户可访问区（.user页/用户栈区）。
  * 依据 Linux write(2) EFAULT 语义。syscall 用它防止用户传内核地址读取敏感数据。 */

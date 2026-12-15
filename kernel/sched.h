@@ -28,7 +28,7 @@
  */
 
 #define SCHED_MAX_TASKS 4
-#define TASK_STACK_SIZE 4096
+#define TASK_STACK_SIZE 8192
 
 #define TASK_UNUSED   0
 #define TASK_RUNNABLE 1
@@ -44,6 +44,12 @@ typedef struct task {
     task_entry_t entry;
     uint32_t pd_phys;      /* 本任务页目录物理地址（CR3），0=共享内核目录 */
     void *private_page;    /* 本任务私有物理页，映射到 TASK_PRIVATE_VADDR */
+    void *user_stack_phys; /* 用户态栈物理页（仅用户态任务） */
+    uint32_t kstack_top;   /* 本任务内核栈顶 -> 写入 TSS.esp0（Ring3 中断落点） */
+    uint32_t is_user;      /* 1=用户态任务(Ring3)，0=内核态任务(Ring0) */
+    uint32_t user_code;    /* 用户态入口虚拟地址 */
+    uint32_t user_stack;   /* 用户态栈顶虚拟地址 */
+    uint32_t user_tag;     /* 用户进程标记（演示用） */
     struct task *next;     /* 单循环链表，实现 round-robin */
 } task_t;
 
@@ -51,6 +57,10 @@ extern task_t *current_task;
 
 void sched_init(void);
 int  sched_create(const char *name, task_entry_t entry);
+/* 创建用户态任务：独立页目录 + 独立用户栈物理页，入口 code 在 Ring3 执行 */
+int  sched_create_user(const char *name, uint32_t code, uint32_t user_stack, uint32_t tag);
+/* 按 pid 查任务（供隔离验证用） */
+task_t *sched_task_by_pid(uint32_t pid);
 void sched_yield(void);
 void sched_shutdown(void);
 void sched_demo(void);

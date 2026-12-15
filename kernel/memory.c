@@ -192,7 +192,7 @@ static uint32_t task_page_dirs[MAX_TASK_DIRS][PD_ENTRIES] __attribute__((aligned
 static uint32_t task_private_pt[MAX_TASK_DIRS][PT_ENTRIES] __attribute__((aligned(4096)));
 static uint32_t task_dir_count = 0;
 
-uint32_t paging_create_task_dir(void *private_phys)
+uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys)
 {
     uint32_t slot = task_dir_count++;
     if (slot >= MAX_TASK_DIRS) slot = MAX_TASK_DIRS - 1;
@@ -202,16 +202,26 @@ uint32_t paging_create_task_dir(void *private_phys)
     uint32_t i;
 
     for (i = 0; i < PD_ENTRIES; i++) pd[i] = 0;
-    /* 共享内核低 16MB 的 4 个页表（Supervisor 权限由全局 page_table 的 PTE 决定） */
+    /* 共享内核低 16MB 的 4 个页表。
+     * PDE 必须带 USER 位：x86 要求 PDE 与 PTE 同时为 User 才允许用户态访问
+     * （U/S 两级都要设，缺一不可）。内核页在共享 page_table 里的 PTE 没有
+     * USER 位，因此仍然只有 Supervisor 能访问，隔离不被破坏。 */
     for (i = 0; i < 4; i++)
-        pd[i] = (uint32_t)(uintptr_t)&page_table[i][0] | PAGE_PRESENT | PAGE_RW;
+        pd[i] = (uint32_t)(uintptr_t)&page_table[i][0] | PAGE_PRESENT | PAGE_RW | PAGE_USER;
 
-    /* 私有页表：PTE[0] -> 私有物理页，Supervisor 可读写 */
+    /* 私有页表：
+     *   PTE[0]  -> 私有物理页（内核用，Supervisor 可读写）
+     *   PTE[16] -> 本进程的用户栈物理页（映射到 USER_STACK_VADDR，User 可读写）
+     * 各进程的用户栈映射到同一 VA 但不同物理页 => 用户栈互相隔离。 */
     for (i = 0; i < PT_ENTRIES; i++) pt[i] = 0;
     pt[0] = ((uint32_t)(uintptr_t)private_phys & 0xFFFFF000u) | PAGE_PRESENT | PAGE_RW;
+    if (user_stack_phys)
+        pt[USER_STACK_PTE_IDX] = ((uint32_t)(uintptr_t)user_stack_phys & 0xFFFFF000u)
+                                  | PAGE_PRESENT | PAGE_RW | PAGE_USER;
 
-    /* PDE[4] 覆盖虚拟地址 16MB..20MB（起点即 TASK_PRIVATE_VADDR），指向该任务私有页表 */
-    pd[4] = (uint32_t)(uintptr_t)&pt[0] | PAGE_PRESENT | PAGE_RW;
+    /* PDE[4] 覆盖虚拟地址 16MB..20MB（起点即 TASK_PRIVATE_VADDR），指向该任务私有页表。
+     * PDE 带 USER 位，用户栈页才能被用户态访问。 */
+    pd[4] = (uint32_t)(uintptr_t)&pt[0] | PAGE_PRESENT | PAGE_RW | PAGE_USER;
 
     return (uint32_t)(uintptr_t)pd;
 }
@@ -238,7 +248,9 @@ int is_user_range(uint32_t addr, uint32_t len)
     /* 必须整体落在单一用户区内（不允许跨越两段之间的内核区） */
     int in_code = (addr >= user_code_page && end < user_code_end);
     int in_stack = (addr >= USER_STACK_LO && end <= USER_STACK_TOP);
-    return (in_code || in_stack) ? 1 : 0;
+    /* 每进程用户栈区：同一 VA，各进程映射到不同物理页 */
+    int in_ustack = (addr >= USER_STACK_VADDR && end < USER_STACK_VADDR + USER_STACK_SIZE);
+    return (in_code || in_stack || in_ustack) ? 1 : 0;
 }
 
 /* ============ 3. 内核堆 (fixed-block size-class 分配器) ============
