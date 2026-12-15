@@ -94,6 +94,7 @@ aster-kernel/
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 内核架构与启动流程
 - [docs/BUILD.md](docs/BUILD.md) — 详细构建与运行指南
 - [docs/REFERENCES.md](docs/REFERENCES.md) — 技术规范来源与精确数值（重要数值均标注出处）
+- [docs/LINUX-REFERENCES.md](docs/LINUX-REFERENCES.md) — 参考 Linux 做内核的资料地图与避坑指南（2026-12-15 查证；虽为 GPL，仍建议抄思想不抄代码）
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 开发路线图
 
 ## 许可证
