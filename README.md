@@ -30,6 +30,11 @@
 - **串口 COM1** 调试输出（可通过 QEMU `-serial stdio` 捕获日志）
 - **PS/2 键盘**驱动（IRQ1，扫描码集 1）
 - **自研 `printk`**：`%s %d %u %x %X %c %%` 格式化，完全不依赖 libc
+- **内存管理**：物理页帧分配器（PMM）+ 32 位分页 + `kmalloc`/`kfree` 固定块堆
+- **用户/内核隔离**：`.user` 段与用户栈设为 User 权限，内核页保持 Supervisor，硬件级 #PF 保护
+- **Ring3 用户态 + 系统调用**：`int 0x80` 门（DPL=3），`SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`，越界指针返回 `-EFAULT`（对齐 Linux errno 14）
+- **调度器**：协作式与抢占式（定时器 IRQ0，0.3s 时间片）轮转，软件上下文切换
+- **每进程地址空间**：独立页目录 + CR3 切换，两个 Ring3 用户进程在同一虚拟地址读到不同值（实测隔离）
 
 ## 快速开始
 

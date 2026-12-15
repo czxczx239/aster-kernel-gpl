@@ -61,7 +61,66 @@ PDE 均带 USER 位（否则整目录用户态进不去），权限在 PTE 粒�
 - 越界：定义 `USER_ISOLATION_TEST` 编译，用户态读取内核页 `0x109000` → `#PF`，`CR2=0x109000`、`ERR=0x5`（用户态读保护违规）。
 - 结论：用户态确实无法访问内核内存，硬件级隔离生效。
 
-> 注：这是**单地址空间内的权限隔离**——内核与用户程序共用一套 identity map，靠 U/S 位分区。真正的**每进程独立地址空间**（独立页目录 + CR3 切换）尚未实现，属于多任务调度的前提，见 ROADMAP。
+> 注：以上是**单地址空间内的权限隔离**。真正的**每进程独立地址空间**（独立页目录 + CR3 切换）已在 v0.4.1/v0.5.0 实现，见下文「每进程地址空间」。
+
+### 每进程地址空间（v0.4.1 / v0.5.0）
+
+每个任务拥有独立的页目录（CR3 指向），结构如下：
+
+| 页目录项 | 映射内容 | 权限 | 说明 |
+|----------|----------|------|------|
+| `pd[0..3]` | 低 16MB identity map | Supervisor（内核页）/ User（`.user` 页、用户栈页） | 4 个页表**全局共享**，保证切 CR3 后内核代码/ISR 栈仍处处有效 |
+| `pd[4]` PTE[0] | 私有数据页 @ `TASK_PRIVATE_VADDR` (0x1000000) | Supervisor | 各任务不同物理页，用于验证隔离 |
+| `pd[4]` PTE[16] | 用户栈页 @ `USER_STACK_VADDR` (0x1010000) | User | 各用户进程不同物理页 |
+
+**关键硬件规则**：x86 要求 **PDE 与 PTE 的 U/S 位同时为 1** 才允许用户态访问，缺一不可。
+- 共享内核 identity map 的 PDE 必须带 `PAGE_USER`，否则 `.user` 页在任务页目录里完全进不去；
+- 但内核页在共享页表中的 PTE 没有 USER 位，因此仍然只有 Ring0 能访问——**内核数据不会被用户态读到**。
+
+**切换时机**：`sched_yield()` 在 `switch_to` 之前写 CR3（`MOV to CR3` 使非 Global 的 TLB 项失效，私有页映射随即生效，依据 OSDev Wiki/Paging）。
+
+**中断落点**：`TSS.esp0` 必须随任务切换更新为该任务自己的内核栈顶，否则 Ring3 任务被中断时 CPU 会把用户态栈帧压到错误的任务栈上。
+
+**实测**（QEMU，两版本一致）：
+- 内核任务读各自私有页 → `a0000001` / `a0000002`，MISMATCH=0；
+- 两个 Ring3 用户进程在**同一虚拟地址 0x1010100** 读到**不同值** `0xc0de0001` / `0xc0de0002`；
+- 两进程用户栈物理页不同（`0x13c000` / `0x13e000`）→ **真进程级地址空间隔离**；
+- 无 #PF / 无 panic。
+
+> 两个已修复的真实 bug（均由 QEMU 实测暴露）：
+> 1. 任务页目录 PDE 缺 `PAGE_USER` → 用户态访问 `.user` 页必然 #PF；
+> 2. 用户栈顶距页边界仅 4 字节，trampoline 写 `[ESP+4]` 参数槽会写穿到相邻未映射页 → #PF（`CR2=0x1011000`）。
+
+### 用户态进程调度（v0.5.0）
+
+Ring3 用户进程与 Ring0 内核任务**共用同一个抢占式调度器**，链路：
+
+```
+sched_create_user()  →  分配用户栈物理页 + 建页目录(CR3) + 预置内核栈
+        │
+        ▼
+switch_to 切入 → user_task_trampoline()
+        │  铺用户栈：[ESP]=伪返回地址, [ESP+4]=tag 参数（模拟一次 call 后的布局）
+        ▼
+jump_to_user() → iret 进 Ring3，执行 .user 段的 user_program()
+        │
+        ├─ int 0x80 → CPU 按 TSS.esp0 切到本任务内核栈 → syscall_dispatch()
+        │     SYS_PUTS / SYS_WRITE / SYS_GETPID / SYS_EXIT
+        │
+        ▼
+SYS_EXIT → 标记 TASK_DEAD → sched_yield() 让出 → 调度器切到下一个任务
+```
+
+- 用户程序只能通过 `int 0x80` 请求内核服务，不得引用任何内核全局变量；
+- `is_user_range()` 扩展为接受每进程用户栈区（`0x1010000`~`0x1011000`），内核据此拒绝越界指针并返回 `-EFAULT`；
+- 抢占仍由定时器 IRQ0 驱动：切走时保存 ESP 指向 ISR 栈，切回时 `ret` 回到 `irq_dispatch` 走完 `iret`。
+
+### 抢占式调度与上下文切换（v0.4.0）
+
+- **协作式**（v0.3.3）：任务主动调用 `sched_yield()`。
+- **抢占式**（v0.4.0）：定时器 IRQ0 在发完 EOI 后调用 `sched_on_timer_irq()`，每 30 tick（100Hz 下 0.3s）强制切换一次，任务无需配合。
+- 上下文切换（`arch/switch.S`）保存/恢复 ESP + callee-saved 寄存器（ebx/esi/edi/ebp）+ EFLAGS，依据 OSDev Wiki/Context Switching，与 Linux 0.01 的 `switch_to()` 同思路。
+- 切换点位于 ISR 栈内：被切走的任务恢复后从同一 ESP 继续执行 `irq_dispatch`，最终由 `iret` 返回原上下文。
 
 ### 系统调用参数校验（v0.3.1）
 
@@ -109,13 +168,20 @@ PDE 均带 USER 位（否则整目录用户态进不去），权限在 PTE 粒�
 | 中断 | arch/idt.c, arch/isr.S | IDT、存根、分发 |
 | 中断控制器 | arch/pic.c, arch/pit.c | PIC 重映射、PIT 时钟 |
 | 驱动 | drivers/*.c | VGA、串口、键盘 |
+| 内存管理 | kernel/memory.c | PMM 页帧分配器、分页、每进程页目录、kmalloc/kfree、用户指针校验 |
+| 调度器 | kernel/sched.c, arch/switch.S | 抢占式轮转、任务控制块、软件上下文切换 |
+| 用户态 | kernel/userland.c, arch/user.S | TSS、Ring3 进入、`int 0x80` 系统调用分发 |
 
 ## 局限与后续方向
 
 当前版本刻意保持精简，以下能力尚未实现（见 ROADMAP.md）：
 
-- 分页与虚拟内存
-- 动态内存分配（kmalloc）
-- 进程/线程调度
-- 系统调用与用户态
-- 文件系统与块设备
+- higher-half 内核（3:1 划分，内核映射到高 1GB）——当前仍是低地址 identity map
+- 真正的 fork/exec + 独立 ELF 加载——用户程序仍编进内核映像的 `.user` 段
+- 优先级调度 / 动态时间片——当前为固定 0.3s 等权轮转
+- 文件系统与块设备（ATA）
+- 网络协议栈
+
+已实现：分页与虚拟内存、PMM 页帧分配器、`kmalloc`/`kfree` 固定块堆、
+协作式与抢占式调度、每进程独立页目录（CR3 切换）、Ring3 用户态与 `int 0x80` 系统调用、
+`EFAULT` 参数校验、用户态地址空间隔离。

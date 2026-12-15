@@ -30,6 +30,11 @@ A 32-bit x86 operating system kernel for education and OS development practice.
 - **Serial COM1** debug output (capture logs via QEMU `-serial stdio`)
 - **PS/2 keyboard** driver (IRQ1, scan code set 1)
 - **Custom `printk`**: `%s %d %u %x %X %c %%` formatting, with no libc dependency
+- **Memory management**: physical page frame allocator (PMM) + 32-bit paging + `kmalloc`/`kfree` fixed-block heap
+- **User/kernel isolation**: the `.user` section and user stack are mapped User while kernel pages stay Supervisor — hardware-enforced `#PF` protection
+- **Ring3 user mode + system calls**: `int 0x80` gate (DPL=3) with `SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`; out-of-range pointers return `-EFAULT` (Linux errno 14 semantics)
+- **Scheduler**: cooperative and preemptive round-robin (timer IRQ0, 0.3s time slice) with software context switching
+- **Per-process address space**: independent page directories with CR3 switching — two Ring3 processes read different values at the same virtual address (verified isolation)
 
 ## Quick Start
 
