@@ -24,7 +24,9 @@
 - [x] 用户态（Ring 3）与系统调用（int 0x80, DPL=3 门）：4 个调用 write/puts/getpid/exit，实测用户程序在 Ring3 运行并成功陷入内核
 - [x] **用户/内核地址空间隔离**（2026-12-15）：链接脚本 `.user` 独占页；分页默认 Supervisor，仅用户代码页+用户栈区设 User。实测用户态访问内核页 0x109000 触发 #PF（CR2=0x109000, ERR=0x5），证明隔离生效
 - [x] **系统调用参数校验**（2026-12-15）：`is_user_range()` 校验用户指针落在 `.user` 页/用户栈区；SYS_PUTS/SYS_WRITE 越界返回 `-EFAULT`（对齐 Linux `write(2)` 语义，EFAULT=14）。实测传内核地址 0x109000 被拒、返回 -EFAULT、不 panic
-- [ ] 多任务轮转调度器（当前单进程，无 CR3 切换/独立地址空间 per-process）
+- [x] **多任务轮转调度器 v0.3.3（2026-12-15）**：协作式 round-robin，3 个 Ring0 内核任务各有独立 4KB 栈；`switch_to` 按 OSDev <Context_Switching> 保存/恢复 ESP + callee-saved 寄存器 + EFLAGS（同 Linux 0.01 switch_to 思路）。QEMU 实测 A/B/C 交替、无 panic。-Ring3 构建开关可切回单用户态演示
+- [ ] 抢占式调度（定时器 IRQ0 触发 sched_yield，Modified Priority 调度）—— 当前为协作式，任务须主动 yield
+- [ ] 独立每进程页表 / CR3 切换（当前所有任务共享 identity map，无地址空间隔离）
 
 ## v0.4.0 — 设备与文件系统
 
