@@ -194,4 +194,28 @@
 
 ---
 
-*文档生成于 2026-12-15。文中【事实】均附来源；【建议】为工程判断，请结合实测验证。*
+## 7. Linux 2.6.18 调度器代码位置速查（2026-12-16 查证并在 v0.6.0 中实测使用）
+
+> 本地源码：`D:/linux-2.6.18/linux-2.6.18/`。以下行号均为 **2.6.18 版本实读核对**，不是凭记忆。
+
+| 位置 | 内容 |
+|---|---|
+| `include/linux/sched.h:487-490` | "Priority values are inverted: lower `p->prio` value means higher priority" —— prio 数值越小优先级越高 |
+| `kernel/sched.c:64` | `NICE_TO_PRIO(nice) = MAX_RT_PRIO + nice + 20` |
+| `kernel/sched.c:87-89` | `MIN_TIMESLICE = max(5*HZ/1000, 1)`、`DEF_TIMESLICE = 100*HZ/1000` |
+| `kernel/sched.c:163-168` | "The higher a thread's priority, the bigger timeslices it gets ... but even the lowest priority thread gets MIN_TIMESLICE worth of execution time" |
+| `kernel/sched.c:172-180` | `SCALE_PRIO(x, prio) = max(x * (MAX_PRIO - prio) / (MAX_USER_PRIO/2), MIN_TIMESLICE)`；`static_prio_timeslice()` 对优于默认优先级用 `DEF_TIMESLICE*4` |
+| `kernel/sched.c:684-687` | `requeue_task()` = `list_move_tail` —— 同优先级层内 FIFO 轮转 |
+| `kernel/sched.c:713-724` | `__normal_prio()`：`bonus = CURRENT_BONUS(p) - MAX_BONUS/2; prio = static_prio - bonus` —— 交互性加成 |
+| `kernel/sched.c:3034-3039` | **时间片到期**：`dequeue_task(p, rq->active)` + `set_tsk_need_resched(p)` + `p->prio = effective_prio(p)`，随后移入 `rq->expired` |
+| `kernel/sched.c:3348-3362` | `rq->active` / `rq->expired` 双数组轮换（active 空时交换）—— 防饿死机制 |
+| `kernel/sched.c:1508` / `:1666` / `:2042` | 抢占触发点：`try_to_wake_up()` / `wake_up_new_task()` / `pull_task()` 中的 `TASK_PREEMPTS_CURR` + `resched_task` |
+
+### 7.1 两个容易踩错的点（都已在 v0.6.0 实测中纠正）
+
+1. **2.6.18 没有 `check_preempt_curr()`** —— 那是 2.6.23 引入 CFS 之后的函数。2.6.18 用 `set_tsk_need_resched()` 标志位传递"需要调度"，该标志只在上述三个抢占触发点和"时间片到期"处置位。
+2. **不是每个 tick 都按优先级抢占。** 高优先级任务若不是"新被唤醒/新创建"的，就不会把正在运行的任务踢下去；正在跑的任务能一直跑到自己的时间片结束。若照搬成"每 tick 选最高优先级"，同级的两个任务会退化成每 tick 互切，**优先级语义（时间片长短）完全失效**——这是自研内核最容易写错的一处。
+
+---
+
+*文档生成于 2026-12-15，2026-12-16 追加第 7 节。文中【事实】均附来源；【建议】为工程判断，请结合实测验证。*

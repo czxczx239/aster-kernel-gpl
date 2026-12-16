@@ -30,35 +30,43 @@ static void put(char c)
     serial_putchar(c);
 }
 
-static void print_uint(uint32_t value, int base, int upper)
+/* 无符号数转字符串（base 进制），写入 buf，返回长度（不含结尾符） */
+static int uint_to_str(uint32_t value, int base, int upper, char *buf)
 {
-    char buf[32];
-    int i = 0;
     const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    int i = 0;
     if (value == 0) {
-        put('0');
-        return;
+        buf[i++] = '0';
+        return i;
     }
     while (value > 0) {
         buf[i++] = digits[value % base];
         value /= base;
     }
-    while (i > 0) {
-        put(buf[--i]);
+    /* 反转成正常顺序 */
+    for (int j = 0; j < i / 2; j++) {
+        char t = buf[j];
+        buf[j] = buf[i - 1 - j];
+        buf[i - 1 - j] = t;
     }
+    return i;
 }
 
-static void print_int(int32_t value)
+/* 输出 buf[0..len) 并按 width 补空格（left_align=1 时补在右侧） */
+static void put_padded(const char *buf, int len, int width, int left_align)
 {
-    if (value < 0) {
-        put('-');
-        /* 避免对 INT_MIN 取负溢出 */
-        print_uint((uint32_t)(-(value + 1)) + 1, 10, 0);
-    } else {
-        print_uint((uint32_t)value, 10, 0);
-    }
+    if (!left_align)
+        for (int i = len; i < width; i++) put(' ');
+    for (int i = 0; i < len; i++) put(buf[i]);
+    if (left_align)
+        for (int i = len; i < width; i++) put(' ');
 }
 
+/* 支持的格式：%s %d %i %u %x %X %c %%，并支持可选修饰符
+ *   '-'  左对齐（补空格在右侧）
+ *   数字  最小字段宽度（不足时补空格在左侧）
+ * 例："%-4s" % "A" -> "A   "；"%3d" % 7 -> "  7"。
+ * 注意：修饰符必须在格式符之前解析，且每个格式符只消耗一个参数。 */
 void printk(const char *fmt, ...)
 {
     va_list ap;
@@ -72,28 +80,65 @@ void printk(const char *fmt, ...)
         p++;
         if (*p == '\0') break;
 
+        /* 修饰符解析：'-' 左对齐 + 十进制宽度 */
+        int left_align = 0;
+        int width = 0;
+        if (*p == '-') {
+            left_align = 1;
+            p++;
+        }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+        if (*p == '\0') break;
+
+        char buf[32];
         switch (*p) {
             case 's': {
                 const char *s = va_arg(ap, const char *);
                 if (!s) s = "(null)";
-                while (*s) put(*s++);
+                int len = 0;
+                while (s[len]) len++;
+                if (!left_align)
+                    for (int i = len; i < width; i++) put(' ');
+                for (int i = 0; i < len; i++) put(s[i]);
+                if (left_align)
+                    for (int i = len; i < width; i++) put(' ');
                 break;
             }
             case 'd':
-            case 'i':
-                print_int(va_arg(ap, int32_t));
+            case 'i': {
+                int32_t v = va_arg(ap, int32_t);
+                int neg = (v < 0);
+                /* 避免对 INT_MIN 取负溢出 */
+                uint32_t u = neg ? (uint32_t)(-(v + 1)) + 1 : (uint32_t)v;
+                int len = uint_to_str(u, 10, 0, buf);
+                int total = len + neg;
+                if (!left_align)
+                    for (int i = total; i < width; i++) put(' ');
+                if (neg) put('-');
+                /* buf 已是正序，直接顺序输出 */
+                for (int i = 0; i < len; i++) put(buf[i]);
+                if (left_align)
+                    for (int i = total; i < width; i++) put(' ');
                 break;
-            case 'u':
-                print_uint(va_arg(ap, uint32_t), 10, 0);
+            }
+            case 'u': {
+                uint32_t u = va_arg(ap, uint32_t);
+                int len = uint_to_str(u, 10, 0, buf);
+                put_padded(buf, len, width, left_align);
                 break;
+            }
             case 'x':
-                put('0'); put('x');
-                print_uint(va_arg(ap, uint32_t), 16, 0);
+            case 'X': {
+                uint32_t u = va_arg(ap, uint32_t);
+                put('0');
+                put(*p);
+                int len = uint_to_str(u, 16, (*p == 'X'), buf);
+                put_padded(buf, len, width, left_align);
                 break;
-            case 'X':
-                put('0'); put('X');
-                print_uint(va_arg(ap, uint32_t), 16, 1);
-                break;
+            }
             case 'c':
                 put((char)va_arg(ap, int32_t));
                 break;

@@ -182,20 +182,25 @@ void paging_init(void)
 }
 
 /* ---- 每进程独立页目录 ----
- * 最多 4 个任务，各自一份页目录（4KB 对齐）。
- * 前 4 个 PDE 指向全局共享的 page_table[0..3]（低 16MB identity map，内核 Supervisor），
+ * 每个任务一份独立页目录（4KB 对齐）。前 4 个 PDE 指向全局共享的
+ * page_table[0..3]（低 16MB identity map，内核 Supervisor），
  * 这样切换 CR3 后内核代码/数据/ISR 栈仍处处有效（栈在低 1MB）。
  * 第 5 个 PDE (index 4 -> 虚拟 4MB) 指向该任务独立页表，
- * 其 PTE[0] 把 TASK_PRIVATE_VADDR 映射到该任务的私有物理页。 */
-#define MAX_TASK_DIRS 4
+ * 其 PTE[0] 把 TASK_PRIVATE_VADDR 映射到该任务的私有物理页。
+ *
+ * 槽位数必须 >= SCHED_MAX_TASKS（6）：曾用 4 时，5 个任务里第 5 个被
+ * 钳制到最后一个槽位，直接覆盖了第 4 个任务的页目录与私有页表，
+ * 导致两个用户进程读到同一物理页（地址空间隔离验证 FAIL）。
+ * 现在超出容量返回 0（失败），不再静默覆盖。 */
+#define MAX_TASK_DIRS 8
 static uint32_t task_page_dirs[MAX_TASK_DIRS][PD_ENTRIES] __attribute__((aligned(4096)));
 static uint32_t task_private_pt[MAX_TASK_DIRS][PT_ENTRIES] __attribute__((aligned(4096)));
 static uint32_t task_dir_count = 0;
 
 uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys)
 {
+    if (task_dir_count >= MAX_TASK_DIRS) return 0;   /* 槽位耗尽：失败，不覆盖已有槽位 */
     uint32_t slot = task_dir_count++;
-    if (slot >= MAX_TASK_DIRS) slot = MAX_TASK_DIRS - 1;
 
     uint32_t *pd = task_page_dirs[slot];
     uint32_t *pt = task_private_pt[slot];

@@ -122,6 +122,49 @@ SYS_EXIT → 标记 TASK_DEAD → sched_yield() 让出 → 调度器切到下一
 - 上下文切换（`arch/switch.S`）保存/恢复 ESP + callee-saved 寄存器（ebx/esi/edi/ebp）+ EFLAGS，依据 OSDev Wiki/Context Switching，与 Linux 0.01 的 `switch_to()` 同思路。
 - 切换点位于 ISR 栈内：被切走的任务恢复后从同一 ESP 继续执行 `irq_dispatch`，最终由 `iret` 返回原上下文。
 
+### 优先级调度器（v0.6.0）
+
+设计依据为本地 Linux 2.6.18 源码（`D:/linux-2.6.18/linux-2.6.18/kernel/sched.c`），**取思想不抄代码**：本实现是单 CPU、线性扫描选任务，远非 Linux 的位图 O(1) 结构。
+
+**优先级约定**（`include/linux/sched.h:487-490`："Priority values are inverted: lower `p->prio` value means higher priority"）—— prio 数值越小优先级越高，0 为最高，共 8 档。
+
+**时间片缩放**（`kernel/sched.c:172-180` 的 `SCALE_PRIO` 同构）：
+
+```
+slice = max(x * (MAX_PRIO - prio) / (MAX_PRIO/2), MIN_TIMESLICE)
+x = (prio < 默认档) ? DEF_SLICE*4 : DEF_SLICE      // Linux: DEF_TIMESLICE*4
+```
+
+| prio | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| 时间片(tick) | 80 | 70 | 60 | 50 | 10 | 7 | 5 | 2 |
+
+依据 `kernel/sched.c:163-168`："The higher a thread's priority, the bigger timeslices it gets ... but even the lowest priority thread gets MIN_TIMESLICE worth of execution time" —— 最低优先级也不饿死。
+
+**抢占语义（与 Linux 2.6.18 一致，不是每 tick 都按优先级重选）**：
+
+| Linux 2.6.18 位置 | 行为 | 本实现对应 |
+|---|---|---|
+| `kernel/sched.c:3034-3039` `update_process_times` | 时间片用尽 → `dequeue_task(p, rq->active)` + `set_tsk_need_resched(p)` + 重算 `p->prio = effective_prio(p)` | `slice_used >= slice_ticks` → 标记 `expired`（退出 active 集）→ 重新选任务 |
+| `kernel/sched.c:1508` `try_to_wake_up` | 唤醒更高优先级任务 → `TASK_PREEMPTS_CURR` → `resched_task` | 任务创建时 `eff_prio(新) < eff_prio(当前)` → 立即抢占 |
+| `kernel/sched.c:1666` `wake_up_new_task` | 创建更高优先级任务 → 同上 | `sched_create()` / `sched_create_user()` 中的抢占检查 |
+
+若每个 tick 都按优先级选，同级 A/B 会退化成每 tick 互切，优先级语义（时间片长短）完全失效。
+
+**防饿死：active/expired 双集轮换**（`kernel/sched.c:3348-3362`）—— 时间片用尽的任务移入 expired 集，只有当 active 集空了才整批换回，因此低优先级任务每轮仍能拿到自己的时间片。
+
+**交互性加成**（`kernel/sched.c:713-724` 的 `__normal_prio` 语义）—— `wait_avg` 近似 Linux 的 `sleep_avg`：等待越久 bonus 越大 → 实际 prio 越小（优先级越高）；一直占用 CPU 的任务被降级。
+
+**实测**（QEMU，3 个 Ring0 任务 prio 0/4/6 + 2 个 Ring3 用户进程）：
+
+| 任务 | prio | slice | 1200 tick 内 cpu_ticks | 实测份额 | 时间片比例 |
+|---|---|---|---|---|---|
+| A | 0 | 80 | 1020 | 85% | 84.2% |
+| B | 4 | 10 | 120 | 10% | 10.5% |
+| C | 6 | 5 | 60 | 5% | 5.3% |
+
+三者均非零（无饿死），内核自动比对实测份额与时间片比例并输出 `[RESULT] PASS`。
+
 ### 系统调用参数校验（v0.3.1）
 
 系统调用运行在 Ring0，必须假设用户传入的指针可能指向内核区。Linux `write(2)` 手册定义：`EFAULT` = "buf is outside your accessible address space"（errno 14）。本项目对齐该语义：
@@ -169,7 +212,7 @@ SYS_EXIT → 标记 TASK_DEAD → sched_yield() 让出 → 调度器切到下一
 | 中断控制器 | arch/pic.c, arch/pit.c | PIC 重映射、PIT 时钟 |
 | 驱动 | drivers/*.c | VGA、串口、键盘 |
 | 内存管理 | kernel/memory.c | PMM 页帧分配器、分页、每进程页目录、kmalloc/kfree、用户指针校验 |
-| 调度器 | kernel/sched.c, arch/switch.S | 抢占式轮转、任务控制块、软件上下文切换 |
+| 调度器 | kernel/sched.c, arch/switch.S | 优先级调度（反向 prio、按优先级缩放时间片、active/expired 双集轮换、交互性加成）、任务控制块、软件上下文切换 |
 | 用户态 | kernel/userland.c, arch/user.S | TSS、Ring3 进入、`int 0x80` 系统调用分发 |
 
 ## 局限与后续方向
@@ -178,10 +221,10 @@ SYS_EXIT → 标记 TASK_DEAD → sched_yield() 让出 → 调度器切到下一
 
 - higher-half 内核（3:1 划分，内核映射到高 1GB）——当前仍是低地址 identity map
 - 真正的 fork/exec + 独立 ELF 加载——用户程序仍编进内核映像的 `.user` 段
-- 优先级调度 / 动态时间片——当前为固定 0.3s 等权轮转
 - 文件系统与块设备（ATA）
 - 网络协议栈
 
 已实现：分页与虚拟内存、PMM 页帧分配器、`kmalloc`/`kfree` 固定块堆、
-协作式与抢占式调度、每进程独立页目录（CR3 切换）、Ring3 用户态与 `int 0x80` 系统调用、
+协作式与抢占式调度、**优先级调度（Linux 2.6.18 O(1) 调度器思想，实测 CPU 份额与优先级成正比）**、
+每进程独立页目录（CR3 切换）、Ring3 用户态与 `int 0x80` 系统调用、
 `EFAULT` 参数校验、用户态地址空间隔离。
