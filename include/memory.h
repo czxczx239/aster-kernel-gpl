@@ -20,6 +20,16 @@
 #include <types.h>
 #include <multiboot.h>
 
+/* Higher Half 支持：内核链接在 0xC0000000，但页表/CR3 需要物理地址。
+ * V2P(虚拟地址)=物理地址。普通内核 KERNEL_BASE=0，higher-half=0xC0000000。 */
+#ifdef ASTER_HIGH_HALF
+#define KERNEL_BASE 0xC0000000u
+#else
+#define KERNEL_BASE 0x0u
+#endif
+#define V2P(x) ((uint32_t)(uintptr_t)(x) - KERNEL_BASE)
+#define P2V(x) ((uint32_t)(x) + KERNEL_BASE)
+
 /* ---- 物理页帧分配器 (bitmap) ---- */
 void     pmm_init(multiboot_info_t *mbi);
 void    *pmm_alloc_page(void);
@@ -49,7 +59,17 @@ void paging_init(void);
 /* 用户数据槽：同样映射到各进程自己的物理页，用于演示"同一 VA 不同值"的隔离效果 */
 #define USER_DATA_VADDR      0x1010100u
 
+/* ELF 用户程序加载区：经典 Linux 用户入口地址 0x08048000，占一页。
+ * exec 演示把 ELF 的 PT_LOAD 段（链接到该地址）映射到这里，User 权限。 */
+#define ELF_LOAD_VADDR       0x08048000u
+#define ELF_LOAD_SIZE        0x1000u
+/* 判断 addr..addr+len 是否完全落在 ELF 加载页内 */
+int is_elf_load_range(uint32_t addr, uint32_t len);
+
 uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys);  /* 返回新页目录物理地址 */
+/* 为 ELF exec 建一个用户任务页目录：共享内核映射 + ELF 页映射 + 用户栈。
+ * 返回页目录物理地址，失败返回 0。 */
+uint32_t paging_create_elf_task_dir(void *elf_phys, void *user_stack_phys);
 void     paging_switch_dir(uint32_t pd_phys);          /* 写 CR3 切地址空间 */
 /* 用户指针边界校验：addr..addr+len 是否完全落在用户可访问区（.user页/用户栈区）。
  * 依据 Linux write(2) EFAULT 语义。syscall 用它防止用户传内核地址读取敏感数据。 */

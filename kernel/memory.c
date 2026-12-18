@@ -84,8 +84,9 @@ void pmm_init(multiboot_info_t *mbi)
         }
     }
 
-    /* 内核占用区（0 到 _kernel_end 之后 64KB）标记为已用 */
-    uint32_t kernel_pages = ((uint32_t)&_kernel_end + 0x10000) / PAGE_SIZE + 1;
+    /* 内核占用区（0 到 _kernel_end 之后 64KB）标记为已用。
+     * higher-half 下 _kernel_end 是高地址，需 V2P 转回物理地址。 */
+    uint32_t kernel_pages = (V2P(&_kernel_end) + 0x10000) / PAGE_SIZE + 1;
     for (i = 0; i < kernel_pages && i < MAX_PAGES; i++) pmm_set_used(i);
 
     /* 统计空闲页 */
@@ -163,12 +164,17 @@ void paging_init(void)
             page_table[t][i] = phys | flags;
         }
         /* PDE 带 USER 位：否则该目录覆盖的所有页用户态都进不去 */
-        uint32_t pt_phys = (uint32_t)(uintptr_t)&page_table[t][0];
+        uint32_t pt_phys = V2P(&page_table[t][0]);
         page_directory[t] = pt_phys | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+#ifdef ASTER_HIGH_HALF
+        /* higher-half：把同一张页表也挂到 PDE[768..771]（0xC0000000..0xC0400000），
+         * 这样切到本页目录后，当前高半 EIP/栈/数据仍有映射，不会 #PF triple fault。 */
+        page_directory[768 + t] = pt_phys | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+#endif
     }
 
     /* 加载 CR3 = 页目录物理地址 */
-    uint32_t pd_phys = (uint32_t)(uintptr_t)&page_directory[0];
+    uint32_t pd_phys = V2P(&page_directory[0]);
     __asm__ volatile ("mov %0, %%cr3" :: "r"(pd_phys));
 
     /* 设置 CR0.PG(bit31) 和 CR0.PE(bit0) 启用分页 */
@@ -211,8 +217,12 @@ uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys)
      * PDE 必须带 USER 位：x86 要求 PDE 与 PTE 同时为 User 才允许用户态访问
      * （U/S 两级都要设，缺一不可）。内核页在共享 page_table 里的 PTE 没有
      * USER 位，因此仍然只有 Supervisor 能访问，隔离不被破坏。 */
-    for (i = 0; i < 4; i++)
-        pd[i] = (uint32_t)(uintptr_t)&page_table[i][0] | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    for (i = 0; i < 4; i++) {
+        pd[i] = V2P(&page_table[i][0]) | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+#ifdef ASTER_HIGH_HALF
+        pd[768 + i] = pd[i];   /* 高半内核映射：切 CR3 后高地址 EIP/栈仍有效 */
+#endif
+    }
 
     /* 私有页表：
      *   PTE[0]  -> 私有物理页（内核用，Supervisor 可读写）
@@ -226,9 +236,9 @@ uint32_t paging_create_task_dir(void *private_phys, void *user_stack_phys)
 
     /* PDE[4] 覆盖虚拟地址 16MB..20MB（起点即 TASK_PRIVATE_VADDR），指向该任务私有页表。
      * PDE 带 USER 位，用户栈页才能被用户态访问。 */
-    pd[4] = (uint32_t)(uintptr_t)&pt[0] | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    pd[4] = V2P(&pt[0]) | PAGE_PRESENT | PAGE_RW | PAGE_USER;
 
-    return (uint32_t)(uintptr_t)pd;
+    return V2P(pd);   /* 返回页目录物理地址供 CR3 使用 */
 }
 
 void paging_switch_dir(uint32_t pd_phys)
@@ -255,7 +265,59 @@ int is_user_range(uint32_t addr, uint32_t len)
     int in_stack = (addr >= USER_STACK_LO && end <= USER_STACK_TOP);
     /* 每进程用户栈区：同一 VA，各进程映射到不同物理页 */
     int in_ustack = (addr >= USER_STACK_VADDR && end < USER_STACK_VADDR + USER_STACK_SIZE);
-    return (in_code || in_stack || in_ustack) ? 1 : 0;
+    /* ELF exec 加载页（0x08048000）*/
+    int in_elf = is_elf_load_range(addr, end - addr + 1);
+    return (in_code || in_stack || in_ustack || in_elf) ? 1 : 0;
+}
+
+/* ---- ELF exec 任务地址空间（v0.7.0）----
+ * ELF 程序链接到 0x08048000（PDE index 32）。用户栈仍在 USER_STACK_VADDR
+ * （0x1010000，PDE index 4）。需要两张页表：一张给 PDE[4]（用户栈），
+ * 一张给 PDE[32]（ELF 段）。内核低 16MB identity map（PDE[0..3]）共享。 */
+#define ELF_PDE_INDEX   (ELF_LOAD_VADDR / 0x400000u)   /* = 32 */
+static uint32_t elf_task_pd[PD_ENTRIES]          __attribute__((aligned(4096)));
+static uint32_t elf_stack_pt[PT_ENTRIES]         __attribute__((aligned(4096)));
+static uint32_t elf_code_pt[PT_ENTRIES]          __attribute__((aligned(4096)));
+static int      elf_task_used = 0;
+
+int is_elf_load_range(uint32_t addr, uint32_t len)
+{
+    if (len == 0) return 0;
+    if (addr > 0xFFFFFFFFu - (len - 1)) return 0;
+    return (addr >= ELF_LOAD_VADDR && (addr + len - 1) < ELF_LOAD_VADDR + ELF_LOAD_SIZE);
+}
+
+uint32_t paging_create_elf_task_dir(void *elf_phys, void *user_stack_phys)
+{
+    if (elf_task_used || !elf_phys || !user_stack_phys) return 0;
+    elf_task_used = 1;
+
+    for (uint32_t i = 0; i < PD_ENTRIES; i++) elf_task_pd[i] = 0;
+
+    /* 共享内核低 16MB：PDE[0..3] 指向全局 page_table[0..3]，带 USER 位
+     * （内核页 PTE 无 USER 位，仍是 Supervisor，隔离不被破坏） */
+    for (uint32_t i = 0; i < 4; i++) {
+        elf_task_pd[i] = V2P(&page_table[i][0]) | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+#ifdef ASTER_HIGH_HALF
+        elf_task_pd[768 + i] = elf_task_pd[i];   /* 高半内核映射 */
+#endif
+    }
+
+    /* 用户栈页：PDE[4] -> elf_stack_pt, PTE[16] -> 用户栈物理页 */
+    for (uint32_t i = 0; i < PT_ENTRIES; i++) elf_stack_pt[i] = 0;
+    elf_stack_pt[USER_STACK_PTE_IDX] = ((uint32_t)(uintptr_t)user_stack_phys & 0xFFFFF000u)
+                                        | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    elf_task_pd[4] = V2P(&elf_stack_pt[0]) | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+
+    /* ELF 段页表：PDE[32] -> 虚拟 0x08048000，对应 PTE -> ELF 段物理页 */
+    for (uint32_t i = 0; i < PT_ENTRIES; i++) elf_code_pt[i] = 0;
+    uint32_t elf_pte = (ELF_LOAD_VADDR >> 12) & 0x3FFu;
+    elf_code_pt[elf_pte] = ((uint32_t)(uintptr_t)elf_phys & 0xFFFFF000u)
+                           | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    elf_task_pd[ELF_PDE_INDEX] = V2P(&elf_code_pt[0])
+                                 | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+
+    return V2P(elf_task_pd);
 }
 
 /* ============ 3. 内核堆 (fixed-block size-class 分配器) ============
@@ -304,7 +366,8 @@ static void heap_refill(uint32_t c)
     uint32_t slot_size = BLOCK_HEADER_SIZE + class_size[c];
     /* 槽大小按 16 对齐（块头已 16，class_size 是 16 的倍数） */
     uint32_t n = PAGE_SIZE / slot_size;
-    uint8_t *base = (uint8_t *)page;
+    /* higher-half 下 pmm 返回物理地址，写堆需转成内核虚拟地址 */
+    uint8_t *base = (uint8_t *)(uintptr_t)P2V((uint32_t)(uintptr_t)page);
 
     for (uint32_t i = 0; i < n; i++) {
         uint8_t *slot = base + i * slot_size;

@@ -35,6 +35,9 @@ A 32-bit x86 operating system kernel for education and OS development practice.
 - **Ring3 user mode + system calls**: `int 0x80` gate (DPL=3) with `SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`; out-of-range pointers return `-EFAULT` (Linux errno 14 semantics)
 - **Priority scheduler**: modelled on the Linux 2.6.18 O(1) scheduler — inverted priority values, time slices scaled by priority, active/expired dual-queue rotation, and an interactivity bonus that prevents starvation. Measured CPU shares are proportional to priority
 - **Per-process address space**: independent page directories with CR3 switching — two Ring3 processes read different values at the same virtual address (verified isolation)
+- **Storage stack**: ATA PIO (LBA28) block driver + FAT12 filesystem — reads `HELLO.TXT` from disk and verifies the cluster chain (verified PASS)
+- **ELF loading / exec**: parses ELF32, loads `PT_LOAD` segments at `0x08048000`, builds an independent user address space, then `iret`s into Ring3 to execute a program read from disk (verified output `Hello from an ELF loaded off disk!`)
+- **Higher-half kernel (optional)**: `-HighHalf` links the kernel at `0xC0000000`, using `V2P/P2V` translation and PDE[768] high mapping (verified: storage + ELF exec still pass in high-half mode)
 
 ## Quick Start
 
@@ -56,7 +59,22 @@ With LLVM (clang + lld) installed, run the PowerShell script:
 powershell -ExecutionPolicy Bypass -File build-llvm.ps1
 ```
 
-Produces `build-llvm/aster-kernel.elf`. Add `-Run` to launch QEMU immediately after building.
+Produces `build-llvm/aster-kernel.elf`. Add `-Run` to launch QEMU immediately after building. Other switches:
+
+| Switch | Effect |
+|--------|--------|
+| `-Run` | Launch QEMU after building |
+| `-Storage` | Generate a FAT12 image, mount it as an IDE disk, run the ATA+FAT12 self-test |
+| `-Exec` | Includes `-Storage`, places `USER.ELF` in the image, and demonstrates loading an ELF from disk into Ring3 |
+| `-HighHalf` | Link with `linker_high.ld` at `0xC0000000` (higher-half kernel) |
+| `-Ring3` / `-Coop` | Fall back to the single-user-mode / cooperative-scheduling demo |
+
+Storage / ELF demo examples:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build-llvm.ps1 -Storage -Exec -Run
+powershell -ExecutionPolicy Bypass -File build-llvm.ps1 -HighHalf -Exec -Run
+```
 
 **Option 2: i686-elf-gcc (standard cross toolchain)**
 
@@ -89,10 +107,13 @@ aster-kernel/
 ├── boot/boot.S          Multiboot header + boot stack + call to kmain
 ├── kernel/              kmain, printk, exception handling
 ├── arch/                GDT, IDT, ISR stubs, PIC, PIT (x86-specific)
-├── drivers/             VGA, serial, keyboard
+├── drivers/             VGA, serial, keyboard, ATA (PIO LBA28)
+├── fs/                  FAT12 filesystem, ELF32 loader
+├── tools/               image builder, ELF demo program, GPL sync script
 ├── include/             common headers and type definitions
 ├── docs/                architecture, build, and reference docs
 ├── linker.ld            linker script (1 MB load address)
+├── linker_high.ld       higher-half linker script (0xC0000000)
 └── Makefile             build system
 ```
 

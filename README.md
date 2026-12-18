@@ -35,6 +35,9 @@
 - **Ring3 用户态 + 系统调用**：`int 0x80` 门（DPL=3），`SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`，越界指针返回 `-EFAULT`（对齐 Linux errno 14）
 - **优先级调度器**：参考 Linux 2.6.18 O(1) 调度器实现（反向优先级约定、按优先级缩放时间片、active/expired 双集轮换、交互性加成防饿死），实测 CPU 份额与优先级成正比
 - **每进程地址空间**：独立页目录 + CR3 切换，两个 Ring3 用户进程在同一虚拟地址读到不同值（实测隔离）
+- **存储栈**：ATA PIO（LBA28）块设备驱动 + FAT12 文件系统，读取磁盘上的 `HELLO.TXT` 并校验簇链（实测 PASS）
+- **ELF 加载 / exec**：解析 ELF32、加载 `PT_LOAD` 段到 `0x08048000`，建立独立用户地址空间后 `iret` 进 Ring3 执行磁盘上的程序（实测输出 `Hello from an ELF loaded off disk!`）
+- **Higher-half 内核（可选）**：`-HighHalf` 开关将内核链接到 `0xC0000000`，通过 `V2P/P2V` 转换与 PDE[768] 高半映射实现（实测在 high-half 下存储 + ELF exec 仍通过）
 
 ## 快速开始
 
@@ -56,7 +59,22 @@
 powershell -ExecutionPolicy Bypass -File build-llvm.ps1
 ```
 
-生成 `build-llvm/aster-kernel.elf`。参数加 `-Run` 可构建后直接启动 QEMU。
+生成 `build-llvm/aster-kernel.elf`。参数加 `-Run` 可构建后直接启动 QEMU。其余开关：
+
+| 开关 | 作用 |
+|------|------|
+| `-Run` | 构建后启动 QEMU |
+| `-Storage` | 生成 FAT12 镜像并挂载为 IDE 硬盘，运行 ATA+FAT12 自检 |
+| `-Exec` | 含 `-Storage`，把 `USER.ELF` 放进镜像并演示从磁盘加载 ELF 到 Ring3 执行 |
+| `-HighHalf` | 用 `linker_high.ld` 链接到 `0xC0000000` 的 higher-half 内核 |
+| `-Ring3` / `-Coop` | 切回单用户态 / 协作式调度演示 |
+
+存储/ELF 演示示例：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build-llvm.ps1 -Storage -Exec -Run
+powershell -ExecutionPolicy Bypass -File build-llvm.ps1 -HighHalf -Exec -Run
+```
 
 **方式二：i686-elf-gcc（标准交叉工具链）**
 
@@ -89,10 +107,13 @@ aster-kernel/
 ├── boot/boot.S          Multiboot 头 + 引导栈 + 调用 kmain
 ├── kernel/              kmain、printk、异常处理
 ├── arch/                GDT、IDT、ISR 存根、PIC、PIT（x86 相关）
-├── drivers/             VGA、串口、键盘
+├── drivers/             VGA、串口、键盘、ATA（PIO LBA28）
+├── fs/                  FAT12 文件系统、ELF32 加载器
+├── tools/               镜像生成器、ELF 演示程序、GPL 同步脚本
 ├── include/             公共头文件与类型定义
 ├── docs/                架构、构建、参考资料文档
 ├── linker.ld            链接脚本（1MB 加载地址）
+├── linker_high.ld       higher-half 链接脚本（0xC0000000）
 └── Makefile             构建系统
 ```
 

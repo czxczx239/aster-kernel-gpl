@@ -16,7 +16,7 @@
 - [x] 解析 Multiboot 内存映射，建立物理页帧分配器（bitmap，128MB 上限）
 - [x] 启用分页（4KB 页，identity map 低 16MB；尚未映射内核到高位）
 - [x] 真正的 kfree：fixed-block size-class 分配器（8 级 16~2048B + 空闲链表 + 块头 magic 校验 + double-free 检测），`kmalloc_selftest()` 实测 PASS（2026-12-15）
-- [ ] 后续：内核高位映射（higher half）
+- [x] 内核高位映射（higher half）—— v0.7.0 完成：`linker_high.ld` 链接到 0xC0000000，`V2P/P2V` 转换 + PDE[768] 高半映射，实测高半下存储 + ELF exec 通过
 
 ## v0.3.0 — 进程与调度
 
@@ -28,17 +28,26 @@
 - [x] **抢占式调度 v0.4.0（2026-12-15）**：定时器 IRQ0 在 EOI 后调用 `sched_on_timer_irq()`，每 30 tick（0.3s）强制切换；切换点在 ISR 栈内，`switch_to` 保存 ESP，切回时 ret 回 irq_dispatch 走完 iret。QEMU 实测单时间片连跑 ~76 tick 后被抢占、三任务交替、无 panic。`-Coop` 开关可切回协作式；`-Ring3` 切回用户态演示
 - [x] **优先级调度 v0.6.0（2026-12-16）**：参考 Linux 2.6.18 O(1) 调度器实现 —— 反向优先级约定（数值越小越高，`include/linux/sched.h:487-490`）、按优先级缩放时间片（`kernel/sched.c:172-180` SCALE_PRIO 同构）、active/expired 双集轮换防饿死（`kernel/sched.c:3348-3362`）、交互性加成（`__normal_prio` 语义，`wait_avg` 近似 `sleep_avg`）。抢占语义与 Linux 2.6.18 一致：时间片到期才调度（`update_process_times` 的 `dequeue_task(active)` + `set_tsk_need_resched`），高优先级任务仅在**唤醒/创建**时抢占（`try_to_wake_up` / `wake_up_new_task` 的 `TASK_PREEMPTS_CURR`），不是每 tick 都按优先级重选。**QEMU 实测：A(prio 0, slice 80) / B(prio 4, slice 10) / C(prio 6, slice 5) 在 1200 tick 内 CPU 份额 85% / 10% / 5%，与时间片比例 84.2% / 10.5% / 5.3% 吻合，三个任务均非零（无饿死），自动判定输出 `PASS`**
 - [x] **每进程独立地址空间 v0.4.1（2026-12-15）**：每个任务独立页目录（共享内核低16MB identity map + 私有页映射到统一虚拟地址 0x1000000 的不同物理页），切换时写 CR3；依据 OSDev/Paging + 用户提供的《每进程页表实现资料.md》。QEMU 实测三任务各读到自己的 A0000001/2/3、MISMATCH=0、无 panic。修过一个真 bug：私有页虚拟地址初用 0x400000（pd[1]，共享 identity map）导致互相覆盖，改为 0x1000000（pd[4]）后隔离生效
-- [ ] Higher-half 内核（3:1 划分，内核映射到高 1GB）—— 当前内核仍在低地址 identity map
+- [x] Higher-half 内核（3:1 划分，内核映射到高 1GB）—— v0.7.0 完成，见上方条目
 - [x] **真正的用户态进程 v0.5.0（2026-12-15）**：2 个 Ring3 用户进程纳入抢占式调度器，各有独立页目录(CR3) + 独立用户栈物理页（映射到同一虚拟地址 0x1010000），user_program 在 Ring3 执行并经 int 0x80 调系统调用；SYS_EXIT 标记 DEAD 后让出调度。**实测：同一 VA 0x1010100 在两个进程读到不同值 0xc0de0001/0xc0de0002，物理页 0x13c000/0x13e000 不同 -> 真隔离**，无 panic。修两个真 bug：① 任务页目录 PDE 缺 PAGE_USER（x86 要求 PDE+PTE 两级都置 User 才允许用户态访问）；② 用户栈顶离页边界仅 4B，trampoline 写 [ESP+4] 参数槽会写穿到未映射页 -> #PF
 - [x] **页目录槽位容量修复（2026-12-16，v0.6.0 期间）**：`MAX_TASK_DIRS` 原为 4，任务数增至 5 后第 5 个被静默钳制到最后一个槽位，**直接覆盖了第 4 个任务的页目录与私有页表**，导致两个用户进程读到同一物理页（隔离验证 FAIL）。改为 8 并在耗尽时返回 0（失败）而非覆盖，QEMU 实测恢复 `ISOLATED OK`（U1=0xc0de0001 / U2=0xc0de0002，栈物理页 0x14a000 vs 0x14c000 不同）
 - [x] **printk 宽度修饰符支持（2026-12-16）**：原 `printk` 只认 `%s %d %i %u %x %X %c %%`，遇 `%-4s` 会走进 default 分支**不消耗参数**，导致整行参数错位。已支持 `-` 左对齐与十进制字段宽度（`%s %d %i %u %x %X %c` 全部生效）
-- [ ] 真正的进程 fork/exec + 独立 ELF 加载（当前用户程序仍编进内核映像的 .user 段）
+- [x] **真正的 ELF exec v0.7.0（2026-12-17）**：解析 ELF32、`PT_LOAD` 段加载到 0x08048000、建独立用户页目录后 `iret` 进 Ring3；`tools/make_image.py` 把 USER.ELF 写入 FAT12 镜像。实测输出 `Hello from an ELF loaded off disk!`。完整 fork（父子进程/写时复制）仍未实现
 
 ## v0.4.0 — 设备与文件系统
 
-- [ ] ATA/IDE 块设备驱动
-- [ ] 简易文件系统
+- [x] **ATA/IDE 块设备驱动 v0.7.0（2026-12-17）**：`drivers/ata.c` PIO 模式 LBA28 读扇区，QEMU 挂 IDE 硬盘实测识别 primary master
+- [x] **简易文件系统 v0.7.0**：`fs/fat12.c` 实现 FAT12 BPB 解析、根目录 8.3 名查找、FAT 簇链读取；实测读 HELLO.TXT 内容与簇链校验 PASS（只读，未实现写入）
 - [ ] 交互式 Shell
+
+## v0.7.0 — 存储 / ELF / Higher-half（2026-12-17）
+
+- [x] ATA PIO LBA28 块设备驱动（`drivers/ata.c`）
+- [x] FAT12 只读文件系统（`fs/fat12.c`，BPB + 根目录 + 簇链）
+- [x] FAT12 镜像生成工具（`tools/make_image.py`，支持 `--add` 写入文件）
+- [x] ELF32 加载器与 exec 演示（`fs/elf32.c`，`PT_LOAD` → 0x08048000 → Ring3）
+- [x] Higher-half 内核（`linker_high.ld` + `boot/boot_high.S` + `V2P/P2V` + PDE[768] 映射）
+- [x] 修复 `build-llvm.ps1` Python 探测（跳过 WindowsApps 商店存根导致 exit=9009，改用实测 `--version` 有效的解释器 + `@ImgArgs` splatting）
 
 ## v1.0.0 — 完整体验
 

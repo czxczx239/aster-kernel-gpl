@@ -210,21 +210,27 @@ x = (prio < 默认档) ? DEF_SLICE*4 : DEF_SLICE      // Linux: DEF_TIMESLICE*4
 | 描述符 | arch/gdt.c, arch/gdt.S | GDT 与 lgdt |
 | 中断 | arch/idt.c, arch/isr.S | IDT、存根、分发 |
 | 中断控制器 | arch/pic.c, arch/pit.c | PIC 重映射、PIT 时钟 |
-| 驱动 | drivers/*.c | VGA、串口、键盘 |
-| 内存管理 | kernel/memory.c | PMM 页帧分配器、分页、每进程页目录、kmalloc/kfree、用户指针校验 |
+| 驱动 | drivers/*.c | VGA、串口、键盘、ATA（PIO LBA28 块设备） |
+| 文件系统 | fs/fat12.c | FAT12 BPB 解析、根目录查找、簇链读取 |
+| ELF 加载 | fs/elf32.c | ELF32 头校验、`PT_LOAD` 段加载、入口返回 |
+| 内存管理 | kernel/memory.c | PMM 页帧分配器、分页、每进程页目录、ELF 任务页目录、higher-half 高半映射（V2P/P2V）、kmalloc/kfree、用户指针校验 |
 | 调度器 | kernel/sched.c, arch/switch.S | 优先级调度（反向 prio、按优先级缩放时间片、active/expired 双集轮换、交互性加成）、任务控制块、软件上下文切换 |
 | 用户态 | kernel/userland.c, arch/user.S | TSS、Ring3 进入、`int 0x80` 系统调用分发 |
+| 镜像工具 | tools/make_image.py | 生成 FAT12 裸镜像并写入测试文件 / USER.ELF |
 
 ## 局限与后续方向
 
-当前版本刻意保持精简，以下能力尚未实现（见 ROADMAP.md）：
+以下能力尚未实现（见 ROADMAP.md）：
 
-- higher-half 内核（3:1 划分，内核映射到高 1GB）——当前仍是低地址 identity map
-- 真正的 fork/exec + 独立 ELF 加载——用户程序仍编进内核映像的 `.user` 段
-- 文件系统与块设备（ATA）
+- 交互式 Shell
+- 图形模式（VBE）与窗口管理
 - 网络协议栈
+- 真正的文件持久化和多文件读写（FAT12 目前只读）
 
 已实现：分页与虚拟内存、PMM 页帧分配器、`kmalloc`/`kfree` 固定块堆、
 协作式与抢占式调度、**优先级调度（Linux 2.6.18 O(1) 调度器思想，实测 CPU 份额与优先级成正比）**、
 每进程独立页目录（CR3 切换）、Ring3 用户态与 `int 0x80` 系统调用、
-`EFAULT` 参数校验、用户态地址空间隔离。
+`EFAULT` 参数校验、用户态地址空间隔离、
+**ATA PIO + FAT12 只读文件系统**（实测读盘并校验簇链 PASS）、
+**ELF32 exec**（从磁盘加载 `PT_LOAD` 到 `0x08048000` 并进 Ring3 执行）、
+**higher-half 内核**（`-HighHalf` 可选，3:1 划分映射内核到高 1GB，实测高半下存储 + exec 通过）。
