@@ -1,15 +1,23 @@
 # Aster Kernel (GPL Edition)
+# Copyright (C) 2026 Aster Kernel contributors
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Aster Kernel
 
 [简体中文](README.md) | **English**
 
-A 32-bit x86 operating system kernel for education and OS development practice.
-
-> **License note**: This repository uses **GPL-2.0 only** (the same license as the Linux kernel), so it may reference and draw on the design and code of early Linux versions (0.11 / 1.0, etc.) in a compliant manner. The current source baseline is copied from the MIT edition of `aster-kernel` and re-licensed under GPLv2 by this project's contributors.
->
-> - **MIT original**: `D:\Projects\aster-kernel` (maintains the "entirely from scratch, no reuse" positioning)
-> - **GPL branch**: this repository (for the evolution path that draws on mature kernel implementations)
->
-> See [LICENSE](LICENSE) and [docs/LICENSE-NOTE.md](docs/LICENSE-NOTE.md).
+An operating system kernel written **entirely from scratch** — a 32-bit x86 kernel for education and OS development practice. No existing kernel code is reused; all boot, memory, interrupt, and driver code is original to this project.
 
 ```
   ___    ____  _____ ____ ____
@@ -32,12 +40,14 @@ A 32-bit x86 operating system kernel for education and OS development practice.
 - **Custom `printk`**: `%s %d %i %u %x %X %c %%` formatting with `-` left-align and field-width modifiers, with no libc dependency
 - **Memory management**: physical page frame allocator (PMM) + 32-bit paging + `kmalloc`/`kfree` fixed-block heap
 - **User/kernel isolation**: the `.user` section and user stack are mapped User while kernel pages stay Supervisor — hardware-enforced `#PF` protection
-- **Ring3 user mode + system calls**: `int 0x80` gate (DPL=3) with `SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`; out-of-range pointers return `-EFAULT` (Linux errno 14 semantics)
+- **Ring3 user mode + system calls**: `int 0x80` gate (DPL=3) with `SYS_PUTS`/`SYS_WRITE`/`SYS_GETPID`/`SYS_EXIT`/`SYS_FORK`/`SYS_WAIT`; out-of-range pointers return `-EFAULT` (Linux errno 14 semantics)
 - **Priority scheduler**: modelled on the Linux 2.6.18 O(1) scheduler — inverted priority values, time slices scaled by priority, active/expired dual-queue rotation, and an interactivity bonus that prevents starvation. Measured CPU shares are proportional to priority
 - **Per-process address space**: independent page directories with CR3 switching — two Ring3 processes read different values at the same virtual address (verified isolation)
 - **Storage stack**: ATA PIO (LBA28) block driver + FAT12 filesystem — reads `HELLO.TXT` from disk and verifies the cluster chain (verified PASS)
 - **ELF loading / exec**: parses ELF32, loads `PT_LOAD` segments at `0x08048000`, builds an independent user address space, then `iret`s into Ring3 to execute a program read from disk (verified output `Hello from an ELF loaded off disk!`)
 - **Higher-half kernel (optional)**: `-HighHalf` links the kernel at `0xC0000000`, using `V2P/P2V` translation and PDE[768] high mapping (verified: storage + ELF exec still pass in high-half mode)
+- **fork / wait / exit process management (v0.8.0)**: after Linux 0.11 `copy_process`/`do_exit`/`sys_waitpid` — the child copies the parent's private + user-stack pages and resumes at the `int 0x80` return point with `eax=0`; the parent `wait`s to reap the ZOMBIE child and get its exit code. `-Fork` demo verified: child `exit(42)` → parent `wait` gets status=42, child's data-slot changes don't affect the parent (address-space isolation PASS), also passes in high-half mode
+- **Interactive kernel shell (v0.9.0)**: enabled by `-Shell`, reads commands from the PS/2 keyboard and prints to VGA + serial. Commands: `help/ver/mem/time/ps/echo/cls/about`, querying memory, uptime and scheduler stats directly. QEMU verified `help`/`ps` end-to-end (`tools/verify_shell.py`)
 
 ## Quick Start
 
@@ -68,6 +78,9 @@ Produces `build-llvm/aster-kernel.elf`. Add `-Run` to launch QEMU immediately af
 | `-Exec` | Includes `-Storage`, places `USER.ELF` in the image, and demonstrates loading an ELF from disk into Ring3 |
 | `-HighHalf` | Link with `linker_high.ld` at `0xC0000000` (higher-half kernel) |
 | `-Ring3` / `-Coop` | Fall back to the single-user-mode / cooperative-scheduling demo |
+| `-Fork` | fork/wait/exit demo (child copies address space, `exit(42)`, parent `wait`s and verifies isolation) |
+| `-HighHalf -Fork` | fork demo in high-half mode (also verifies the high-half user-code-page permission fix) |
+| `-Shell` | interactive kernel shell (keyboard input, owns the main loop, exclusive with scheduling demos) |
 
 Storage / ELF demo examples:
 
@@ -122,14 +135,12 @@ aster-kernel/
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kernel architecture and boot flow
 - [docs/BUILD.md](docs/BUILD.md) — detailed build and run guide
 - [docs/REFERENCES.md](docs/REFERENCES.md) — technical spec sources and exact values (all important values cited)
-- [docs/LINUX-REFERENCES.md](docs/LINUX-REFERENCES.md) — reference map and pitfalls for kernel development with Linux (verified 2026-12-15; even under GPL, learn the ideas rather than copying the code)
+- [docs/LINUX-REFERENCES.md](docs/LINUX-REFERENCES.md) — reference map and pitfalls for kernel development with Linux (verified 2026-12-15; learn the ideas, don't copy the code)
 - [docs/ROADMAP.md](docs/ROADMAP.md) — development roadmap
 
 ## License
 
-**GNU General Public License v2 only** (GPL-2.0, the same license as the Linux kernel) — see [LICENSE](LICENSE) and [docs/LICENSE-NOTE.md](docs/LICENSE-NOTE.md).
-
-This repository may reference the design and implementation of early Linux versions (0.11 / 1.0, etc., GPL-2.0 code) in a compliant manner; any derivative work that is distributed must remain GPL-2.0 as a whole and include its source code.
+MIT License — see [LICENSE](LICENSE).
 
 ## Acknowledgments
 

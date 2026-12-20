@@ -31,6 +31,7 @@
 #include <ata.h>
 #include <fat12.h>
 #include <elf32.h>
+#include <shell.h>
 
 extern void userland_start(void);
 extern void jump_to_user(uint32_t code, uint32_t stack);
@@ -247,6 +248,12 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
     for (;;) { __asm__ volatile ("hlt"); }
 #endif
 
+#ifdef ASTER_SHELL
+    /* 7s. 交互式内核 Shell（-Shell）：独占主循环，从键盘读命令。
+     * 键盘 IRQ1 已在 keyboard_init 中显式 unmask，PIT 提供 uptime。 */
+    __asm__ volatile ("sti");   /* 开中断：键盘 IRQ1 才能把按键送入缓冲 */
+    shell_run();                /* 不返回 */
+#else
 #ifdef RUN_DEMO_RING3
     /* 7a. 用户态 + 系统调用（Ring3 测试程序） */
     userland_init();
@@ -264,6 +271,7 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
     sched_demo();                /* 单向切入任务栈，不返回 */
 #endif
 #endif
+#endif   /* ASTER_SHELL */
 
     printk("\nSystem ready. Type to echo. Time shown top-right.\n\n");
 

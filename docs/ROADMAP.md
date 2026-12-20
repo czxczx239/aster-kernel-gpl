@@ -1,3 +1,18 @@
+# Aster Kernel (GPL Edition)
+# Copyright (C) 2026 Aster Kernel contributors
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
 # 开发路线图
 
 ## v0.1.0 — 基础内核（当前）
@@ -32,7 +47,7 @@
 - [x] **真正的用户态进程 v0.5.0（2026-12-15）**：2 个 Ring3 用户进程纳入抢占式调度器，各有独立页目录(CR3) + 独立用户栈物理页（映射到同一虚拟地址 0x1010000），user_program 在 Ring3 执行并经 int 0x80 调系统调用；SYS_EXIT 标记 DEAD 后让出调度。**实测：同一 VA 0x1010100 在两个进程读到不同值 0xc0de0001/0xc0de0002，物理页 0x13c000/0x13e000 不同 -> 真隔离**，无 panic。修两个真 bug：① 任务页目录 PDE 缺 PAGE_USER（x86 要求 PDE+PTE 两级都置 User 才允许用户态访问）；② 用户栈顶离页边界仅 4B，trampoline 写 [ESP+4] 参数槽会写穿到未映射页 -> #PF
 - [x] **页目录槽位容量修复（2026-12-16，v0.6.0 期间）**：`MAX_TASK_DIRS` 原为 4，任务数增至 5 后第 5 个被静默钳制到最后一个槽位，**直接覆盖了第 4 个任务的页目录与私有页表**，导致两个用户进程读到同一物理页（隔离验证 FAIL）。改为 8 并在耗尽时返回 0（失败）而非覆盖，QEMU 实测恢复 `ISOLATED OK`（U1=0xc0de0001 / U2=0xc0de0002，栈物理页 0x14a000 vs 0x14c000 不同）
 - [x] **printk 宽度修饰符支持（2026-12-16）**：原 `printk` 只认 `%s %d %i %u %x %X %c %%`，遇 `%-4s` 会走进 default 分支**不消耗参数**，导致整行参数错位。已支持 `-` 左对齐与十进制字段宽度（`%s %d %i %u %x %X %c` 全部生效）
-- [x] **真正的 ELF exec v0.7.0（2026-12-17）**：解析 ELF32、`PT_LOAD` 段加载到 0x08048000、建独立用户页目录后 `iret` 进 Ring3；`tools/make_image.py` 把 USER.ELF 写入 FAT12 镜像。实测输出 `Hello from an ELF loaded off disk!`。完整 fork（父子进程/写时复制）仍未实现
+- [x] **真正的 ELF exec v0.7.0（2026-12-17）**：解析 ELF32、`PT_LOAD` 段加载到 0x08048000、建独立用户页目录后 `iret` 进 Ring3；`tools/make_image.py` 把 USER.ELF 写入 FAT12 镜像。实测输出 `Hello from an ELF loaded off disk!`。完整 fork 于 v0.8.0 实现（见下方）
 
 ## v0.4.0 — 设备与文件系统
 
@@ -48,6 +63,22 @@
 - [x] ELF32 加载器与 exec 演示（`fs/elf32.c`，`PT_LOAD` → 0x08048000 → Ring3）
 - [x] Higher-half 内核（`linker_high.ld` + `boot/boot_high.S` + `V2P/P2V` + PDE[768] 映射）
 - [x] 修复 `build-llvm.ps1` Python 探测（跳过 WindowsApps 商店存根导致 exit=9009，改用实测 `--version` 有效的解释器 + `@ImgArgs` splatting）
+
+## v0.8.0 — 进程管理 fork / wait / exit（2026-12-19）
+
+- [x] **fork()**：参考 Linux 0.11 `copy_process()` / 2.6.18 `do_fork()`，子进程复制父的私有页 + 用户栈页内容、建独立页目录；内核栈预置伪造 iret 帧（取自父 `int 0x80` 中断帧），`user.S:fork_child_enter` 设用户段 + `eax=0` 后 `iret` 回 fork 返回点 —— 子返回 0、父返回子 pid
+- [x] **exit() / waitpid()**：`SYS_EXIT` 置 `TASK_ZOMBIE` + 记录退出码 + 唤醒阻塞父进程（Linux 0.11 `do_exit`/`tell_father`）；`SYS_WAIT` 回收 ZOMBIE 子进程（`release()`）带回 status，无子进程返回 -1(ECHILD)
+- [x] **地址空间隔离实证**：父 fork 前写 `USER_DATA_VADDR=0xC0DE0001`，子改为 `0xBABE0002` 并 `exit(42)`；父 `wait` 得 status=42 且读回自己仍是 `0xC0DE0001` -> 副本隔离 PASS（父 exit(0) 为证）
+- [x] **修复通用寄存器遗漏**：`make_fork_stack()` 初版把 ebp/ebx/esi/edi 置 0，子进程 `ebp=0` 导致局部数组地址 `0xffffffb4` -> `-EFAULT`；改为从父中断帧复制后修复
+- [x] **修复高半用户代码页权限（隐藏 bug）**：`paging_init()` 用 `V2P()` 转物理地址比较用户代码页，否则高半构建下 `&_user_start=0xC0109000` 与 0..16MB `phys` 永不匹配、PTE 缺 USER 位 -> Ring3 取指 `#PF(ERR=0x5)`。修复后 `-HighHalf -Fork` 完整通过
+- [x] **验收**：默认构建（ISOLATED OK + 优先级份额 85/10/5 PASS）、`-Storage -Exec`、`-HighHalf -Fork`、`-Coop`、MIT 与 GPL 双版 fork 演示全部 QEMU 实测通过
+
+## v0.9.0 — 交互式内核 Shell（2026-12-19）
+
+- [x] **交互式 Shell**：`kernel/shell.c` + `-Shell` 开关，从 PS/2 键盘读一行命令，经 `printk` 输出到 VGA + 串口。命令集 `help/ver/mem/time/ps/echo/cls/about`，全部走内核现有接口（pmm/kmalloc/pit/sched），不依赖 libc（本地字符串比较/数字格式化）。QEMU 实测 `help` → 命令列表、`ps` → `[SCHED] priority stats` 全链路通过（`tools/verify_shell.py`）
+- [x] **修复键盘 IRQ1 未使能**：`keyboard_init()` 原只注册 handler，PIC 重映射后 IRQ1 默认屏蔽从未解除——键盘输入实际从不触发。补 `pic_unmask_irq(1)` 后按键真正进入环形缓冲。顺带在 aster-os 发现并修复同一 bug
+- [x] **回归**：默认构建 `ISOLATED OK` + 优先级 PASS、`-Fork` 演示 `child fork=0 exit42` + `status=42` 全部通过（`tools/regress_check.py`），键盘改动未破坏原有功能
+- [x] **Linux 参考版本扩展**：`D:\linux` 下新增 2.6.32.71 与 3.4 源码；查证两者 fork 语义与 0.11/2.6.18 一脉相承（`copy_process()` + `wake_up_new_task()`，见 `kernel/fork.c`），本项目 v0.8.0 fork 设计依据仍成立
 
 ## v1.0.0 — 完整体验
 

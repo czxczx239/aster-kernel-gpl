@@ -1,3 +1,18 @@
+# Aster Kernel (GPL Edition)
+# Copyright (C) 2026 Aster Kernel contributors
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
 # Aster Kernel 架构设计
 
 ## 设计目标
@@ -233,4 +248,18 @@ x = (prio < 默认档) ? DEF_SLICE*4 : DEF_SLICE      // Linux: DEF_TIMESLICE*4
 `EFAULT` 参数校验、用户态地址空间隔离、
 **ATA PIO + FAT12 只读文件系统**（实测读盘并校验簇链 PASS）、
 **ELF32 exec**（从磁盘加载 `PT_LOAD` 到 `0x08048000` 并进 Ring3 执行）、
-**higher-half 内核**（`-HighHalf` 可选，3:1 划分映射内核到高 1GB，实测高半下存储 + exec 通过）。
+**higher-half 内核**（`-HighHalf` 可选，3:1 划分映射内核到高 1GB，实测高半下存储 + exec 通过）、
+**fork/wait/exit 进程管理**（v0.8.0，`-Fork` 演示：子进程复制父的私有页 + 用户栈页并从 `int 0x80` 返回点以 `eax=0` 继续，父 `wait` 回收 ZOMBIE 子进程取退出码；实测 status=42 正确传递、子进程改数据槽不影响父 -> 地址空间隔离）。
+
+### fork 的实现要点（v0.8.0）
+参考 Linux 0.11 `kernel/fork.c copy_process()` 与 2.6.18 `kernel/fork.c do_fork()`：
+- **复制地址空间**：分配新私有页 + 用户栈页，`memcpy` 复制父页内容（当前 CR3 仍是父目录），再用 `paging_create_task_dir()` 建独立页目录映射新物理页。
+- **恢复点**：子进程内核栈预置一份伪造的 iret 帧（`eip/cs/eflags/esp/ss` 取自父的 `int 0x80` 中断帧），`switch_to` 切入后 `ret` 到 `user.S:fork_child_enter`，设用户段 + `eax=0` 后 `iret` 回用户态 fork 返回点——即 `fork()` 在子进程返回 0、父进程返回子 pid。
+- **通用寄存器**：`make_fork_stack()` 把父中断帧的 `ebp/ebx/esi/edi` 放进 switch_to 恢复帧。曾因把这些置 0 导致子进程 `ebp=0`、局部数组地址 `0xffffffb4` -> `-EFAULT`；补齐后修复。
+- **ZOMBIE/wait**：`SYS_EXIT` 置 `TASK_ZOMBIE` 并记录退出码、唤醒阻塞父进程（Linux 0.11 `do_exit`/`tell_father`）；`SYS_WAIT` 扫描并回收 ZOMBIE 子进程（`release()`），带回 status。无子进程返回 -1（ECHILD）。
+- **高半修复**：`paging_init()` 比较用户代码页时用 `V2P()` 转物理地址——高半构建下 `&_user_start` 是 `0xC0109000`，直接与 0..16MB 的 `phys` 比较永不匹配，用户代码页 PTE 缺 USER 位导致 Ring3 取指 `#PF(ERR=0x5)`。
+
+### 交互式 Shell（v0.9.0，`-Shell`）
+`kernel/shell.c` 独占主循环：从 PS/2 键盘读一行命令，经 `printk` 输出到 VGA + 串口。命令 `help/ver/mem/time/ps/echo/cls/about` 全部调用内核现有接口（pmm/kmalloc/pit/sched），字符串比较与数字格式化本地实现，不依赖 libc。
+
+键盘路径的关键修复：`keyboard_init()` 原本只注册 IRQ1 handler，PIC 重映射后 IRQ1 默认屏蔽从未解除——键盘输入实际从不触发。补 `pic_unmask_irq(1)` 后，键盘字符进入 128 字节环形缓冲（`keyboard_getc()` 非阻塞读），Shell 主循环 `hlt` 等待中断唤醒后消费。`tools/verify_shell.py` 通过 QEMU monitor TCP 注入按键，实测 `help`/`ps` 全链路通过。

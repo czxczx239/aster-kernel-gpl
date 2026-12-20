@@ -17,7 +17,7 @@
 # 当没有 i686-elf-gcc 时，用本机 LLVM 工具链构建 freestanding i386 ELF 内核
 # 用法: powershell -ExecutionPolicy Bypass -File build-llvm.ps1 [-Run]
 
-param([switch]$Run, [switch]$Ring3, [switch]$Coop, [switch]$Storage, [switch]$Exec, [switch]$HighHalf, [switch]$Fork)
+param([switch]$Run, [switch]$Ring3, [switch]$Coop, [switch]$Storage, [switch]$Exec, [switch]$HighHalf, [switch]$Fork, [switch]$Shell)
 
 # Higher Half 构建的额外编译宏
 $HIGH_FLAG = @()
@@ -34,6 +34,8 @@ if ($Storage) { $STORAGE_FLAG += "-DASTER_STORAGE_TEST" }
 if ($Exec) { $STORAGE_FLAG += "-DASTER_ELF_TEST" }
 # -Fork 打开 fork/wait/exit 进程管理演示（与 -Ring3/-Coop 互斥优先）
 if ($Fork) { $CFLAGS_DEMO = @("-DASTER_FORK_TEST", "-DASTER_USERPROC") }
+# -Shell 打开交互式内核 Shell（独占主循环，与调度演示互斥，优先级最高）
+if ($Shell) { $CFLAGS_DEMO = @("-DASTER_SHELL") }
 
 $ErrorActionPreference = "Stop"
 $Root  = $PSScriptRoot
@@ -58,7 +60,7 @@ $Sources = @(
   "kernel\kernel.c","kernel\printk.c","kernel\exception.c",
   "drivers\vga.c","drivers\serial.c","drivers\keyboard.c",
   "arch\gdt.c","arch\idt.c","arch\pic.c","arch\pit.c",
-  "kernel\memory.c","kernel\userland.c","kernel\sched.c",
+  "kernel\memory.c","kernel\userland.c","kernel\sched.c","kernel\shell.c",
   "drivers\ata.c","fs\fat12.c","fs\elf32.c"
 )
 

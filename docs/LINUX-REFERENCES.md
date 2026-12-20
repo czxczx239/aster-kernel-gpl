@@ -1,3 +1,18 @@
+# Aster Kernel (GPL Edition)
+# Copyright (C) 2026 Aster Kernel contributors
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
 # MyOS 参考 Linux 做内核：资料地图与避坑指南
 
 > **查证日期**：2026-12-15（所有链接与版本当日联网核对）
@@ -218,4 +233,22 @@
 
 ---
 
-*文档生成于 2026-12-15，2026-12-16 追加第 7 节。文中【事实】均附来源；【建议】为工程判断，请结合实测验证。*
+## 8. 新增参考版本：2.6.32.71 与 3.4（2026-12-19 查证）
+
+`D:\linux` 下新增两份完整内核源码树：`linux-2.6.32.71`（LTS，2016-03 发布）与 `linux-3.4`（2012-05 发布）。本次逐条核对了 fork 路径，确认本项目 v0.8.0 的设计依据在这些版本中依然成立：
+
+| 版本 | 文件与行 | 【事实】实现 |
+|---|---|---|
+| 2.6.32.71 | `kernel/fork.c:981` | `static struct task_struct *copy_process(...)` —— 子进程由 `copy_process()` 创建 |
+| 2.6.32.71 | `kernel/fork.c:1368` | `long do_fork(...)`，`:1417` 调用 `copy_process(clone_flags, ...)` |
+| 2.6.32.71 | `kernel/exit.c:1612` | `static long do_wait(struct wait_opts *wo)`，`:1706`/`:1768` 由 `sys_wait4`/`sys_waitpid` 调用 |
+| 3.4 | `kernel/fork.c:1116` | `copy_process()` 签名新增 `struct pid *pid, int trace`，核心语义不变 |
+| 3.4 | `kernel/fork.c:1544` | `do_fork(...)`，`:1588` 调用 `copy_process()`，`:1610` 调用 `wake_up_new_task(p)` |
+
+**【事实】** 从 0.11 → 2.6.18 → 2.6.32 → 3.4，fork 的骨架始终是 `do_fork()` → `copy_process()` → `wake_up_new_task()`，wait 始终是 `sys_wait4()` → `do_wait()` 回收 `EXIT_ZOMBIE`。本项目 v0.8.0 的 `sched_fork/sched_exit/sched_wait` 只取这套语义（复制地址空间、子返回 0、父 wait 回收、ZOMBIE 终态），不复制其数据结构与锁机制——这个取舍在新版本面前仍然正确。
+
+**【建议】** 2.6.32 与 3.4 已引入 cgroup、userns、RCU 等复杂机制，对自研教学内核没有直接参考价值；若要继续演进调度器，重点仍是 2.6.18 的 O(1) 语义（第 7 节），而非这些版本新增的子系统。
+
+---
+
+*文档生成于 2026-12-15，2026-12-16 追加第 7 节，2026-12-19 追加第 8 节。文中【事实】均附来源；【建议】为工程判断，请结合实测验证。*

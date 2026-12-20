@@ -16,6 +16,7 @@
 
 #include <keyboard.h>
 #include <idt.h>
+#include <pic.h>
 #include <io.h>
 #include <printk.h>
 #include <types.h>
@@ -38,6 +39,13 @@ static const char scancode_ascii[128] = {
    0,   0,  0,  0,  0,  0,  0,  0
 };
 
+/* 输入环形缓冲：IRQ1 写、主循环读。单生产者单消费者，无需锁。
+ * 供交互式 Shell（kernel/shell.c）消费；非 Shell 构建下只回显不使用。 */
+#define KB_BUF_SIZE 128
+static volatile char kb_buf[KB_BUF_SIZE];
+static volatile uint32_t kb_head = 0;
+static volatile uint32_t kb_tail = 0;
+
 static void keyboard_handler(registers_t *regs)
 {
     (void)regs;
@@ -47,12 +55,26 @@ static void keyboard_handler(registers_t *regs)
     if (!(scancode & 0x80)) {
         char c = scancode_ascii[scancode & 0x7F];
         if (c) {
-            printk("%c", c);
+            uint32_t next = (kb_head + 1u) % KB_BUF_SIZE;
+            if (next != kb_tail) {         /* 满则丢弃，不覆盖未读数据 */
+                kb_buf[kb_head] = c;
+                kb_head = next;
+            }
+            printk("%c", c);              /* 保留原有回显 */
         }
     }
+}
+
+int keyboard_getc(char *out)
+{
+    if (!out || kb_tail == kb_head) return 0;
+    *out = kb_buf[kb_tail];
+    kb_tail = (kb_tail + 1u) % KB_BUF_SIZE;
+    return 1;
 }
 
 void keyboard_init(void)
 {
     irq_register_handler(1, keyboard_handler);
+    pic_unmask_irq(1);        /* PIC 重映射后 IRQ1 默认被屏蔽，必须显式使能 */
 }
