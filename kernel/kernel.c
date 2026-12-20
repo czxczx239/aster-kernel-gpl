@@ -258,7 +258,11 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
      * 每个任务独立页目录(CR3) + 独立内核栈；用户进程另有独立用户栈页。 */
     userland_init();             /* TSS + int 0x80 门（用户进程需要系统调用） */
     __asm__ volatile ("sti");
+#ifdef ASTER_FORK_TEST
+    sched_fork_demo();           /* fork/wait/exit 演示（v0.8.0） */
+#else
     sched_demo();                /* 单向切入任务栈，不返回 */
+#endif
 #endif
 
     printk("\nSystem ready. Type to echo. Time shown top-right.\n\n");

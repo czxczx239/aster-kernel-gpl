@@ -82,3 +82,21 @@ isr128:
     add $8, %esp            /* 丢弃 int_no/err_code */
     iret
 .size isr128, . - isr128
+
+/* fork_child_enter —— fork 子进程第一次被 switch_to 切入后的入口 (v0.8.0)
+ * 栈布局由 sched.c 的 make_fork_stack() 预置：切入后 ESP 正好指向伪造
+ * iret 帧的 EIP 字段。此处只需恢复用户段寄存器并把 EAX 清零，然后 iret
+ * 回到用户态 int 0x80 的下一条指令——即 fork() 返回点。
+ * 依据 Linux 0.11 kernel/fork.c copy_process(): "p->tss.eax = 0"，
+ * 子进程 fork 返回 0，父进程返回子进程 pid。 */
+.global fork_child_enter
+.type fork_child_enter, @function
+fork_child_enter:
+    mov $0x23, %eax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    xor %eax, %eax          /* fork() 在子进程返回 0 */
+    iret
+.size fork_child_enter, . - fork_child_enter

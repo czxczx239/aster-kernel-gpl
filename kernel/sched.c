@@ -21,11 +21,13 @@
 #include <sched.h>
 #include <printk.h>
 #include <memory.h>
+#include <string.h>     /* memcpy：fork 复制用户地址空间 */
 #include <userland.h>   /* tss_set_kernel_stack() / user_program() */
 
 extern void switch_to(uint32_t *old_esp, uint32_t new_esp);
 extern void jump_to_task(uint32_t new_esp);
 extern void jump_to_user(uint32_t code, uint32_t stack);
+extern void fork_child_enter(void);   /* user.S：子进程 iret 回用户态、eax=0 */
 
 /* 前向声明：创建任务时需要用它判断新任务是否应立即抢占 */
 static uint32_t eff_prio(const task_t *t);
@@ -242,6 +244,161 @@ task_t *sched_task_by_pid(uint32_t pid)
     for (uint32_t i = 0; i < task_count; i++)
         if (tasks[i].pid == pid) return &tasks[i];
     return 0;
+}
+
+/* ==================== 进程管理 v0.8.0 ====================
+ * 设计依据：
+ *  - Linux 0.11 kernel/fork.c copy_process(): 复制 task_struct，"p->tss.eax = 0"
+ *    （子进程 fork 返回 0），eip/eflags/esp 等寄存器从父的中断帧复制；
+ *    kernel/exit.c do_exit() 置 TASK_ZOMBIE；sys_waitpid() 回收 ZOMBIE 子进程。
+ *  - Linux 2.6.18 kernel/fork.c do_fork(): copy_process() + wake_up_new_task()。
+ * 本实现为单 CPU、静态任务数组，只取上述语义，不复制数据结构。
+ */
+
+/* 构造 fork 子进程的内核栈：从高到低预置
+ *   [iret 帧: eip/cs/eflags/esp/ss]  <- fork_child_enter iret 用
+ *   [ret 目标: fork_child_enter]
+ *   [ebp/ebx/esi/edi/eflags]         <- switch_to 恢复用
+ * switch_to 切入后 ret 到 fork_child_enter，其 esp 恰指向 iret 帧的 eip。
+ * iret 从父 int 0x80 中断帧恢复 eip/eflags/esp -> 回到 fork 调用点之后。 */
+static uint32_t make_fork_stack(uint32_t slot, registers_t *regs)
+{
+    uint32_t top = (uint32_t)(uintptr_t)&task_stacks[slot][TASK_STACK_SIZE];
+    top &= ~0xFu;
+    uint32_t *sp = (uint32_t *)top;
+
+    /* iret 帧（push 顺序从高到低：ss, esp, eflags, cs, eip） */
+    *--sp = regs->ss;             /* ss    = 0x23 用户数据段 */
+    *--sp = regs->useresp;        /* esp   = 用户栈指针（与父相同 VA，页已复制） */
+    *--sp = regs->eflags | 0x200; /* eflags: IF=1 */
+    *--sp = regs->cs;             /* cs    = 0x1B 用户代码段 */
+    *--sp = regs->eip;            /* eip   = int 0x80 下一条指令 = fork 返回点 */
+    /* switch_to 恢复帧：通用寄存器必须取父 int 0x80 中断帧里的值，
+     * 否则子进程 ebp=0 -> 局部数组地址 -0x4c(%ebp)=0xffffffb4 -> EFAULT。
+     * 对齐 Linux 0.11 copy_process() 复制 ebp/ebx/esi/edi/esp 全部寄存器。
+     * switch_to 恢复顺序：popfl / pop edi / pop esi / pop ebx / pop ebp / ret，
+     * 故 push 顺序（高->低）必须与之相反：retaddr, ebp, ebx, esi, edi, eflags。 */
+    *--sp = (uint32_t)(uintptr_t)fork_child_enter;  /* ret -> 子进程入口 */
+    *--sp = regs->ebp;            /* ebp：栈帧基址，子进程须与父一致 */
+    *--sp = regs->ebx;            /* ebx */
+    *--sp = regs->esi;            /* esi */
+    *--sp = regs->edi;            /* edi */
+    *--sp = 0x202;                /* eflags IF=1 */
+    return (uint32_t)(uintptr_t)sp;
+}
+
+int sched_fork(registers_t *regs)
+{
+    if (task_count >= SCHED_MAX_TASKS) return -1;
+    if (!current_task || !current_task->is_user) return -1;
+
+    uint32_t slot = task_count;
+    task_t *parent = current_task;
+
+    /* 复制父的用户地址空间到新物理页（当前 CR3 仍是父目录，虚拟地址可读） */
+    void *new_priv = pmm_alloc_page();
+    void *new_ustack = pmm_alloc_page();
+    if (!new_priv || !new_ustack) {
+        if (new_priv) pmm_free_page(new_priv);
+        if (new_ustack) pmm_free_page(new_ustack);
+        return -1;
+    }
+    memcpy(new_priv, (const void *)TASK_PRIVATE_VADDR, 4096);
+    memcpy(new_ustack, (const void *)USER_STACK_VADDR, 4096);
+
+    uint32_t pd = paging_create_task_dir(new_priv, new_ustack);
+    if (!pd) {
+        pmm_free_page(new_priv);
+        pmm_free_page(new_ustack);
+        return -1;
+    }
+
+    task_t *child = &tasks[slot];
+    child->pid     = slot + 1;
+    child->state   = TASK_RUNNABLE;
+    child->name    = "child";
+    child->entry   = 0;
+    child->is_user = 1;
+    child->private_page    = new_priv;
+    child->user_stack_phys = new_ustack;
+    child->pd_phys = pd;
+    child->kstack_top = (uint32_t)(uintptr_t)&task_stacks[slot][TASK_STACK_SIZE] & ~0xFu;
+    child->esp     = make_fork_stack(slot, regs);
+    child->user_code  = regs->eip;
+    child->user_stack = regs->useresp;
+    child->user_tag   = parent->user_tag;
+    child->parent_pid = parent->pid;
+    child->exit_code  = 0;
+    child->prio       = parent->prio;
+    child->slice_ticks = parent->slice_ticks;
+    child->slice_used  = 0;
+    child->wait_avg = 0;
+    child->cpu_ticks = 0;
+    child->expired  = 0;
+
+    /* 插入循环链表尾（Linux 2.6 wake_up_new_task：新子任务进入运行队列） */
+    task_t *p = parent;
+    while (p->next != parent) p = p->next;
+    p->next = child;
+    child->next = parent;
+    task_count++;
+
+    printk("[FORK] parent pid=%d forked child pid=%d (child resumes at eip=%x, eax=0)\n",
+           parent->pid, child->pid, regs->eip);
+    return (int)child->pid;
+}
+
+void sched_exit(int code)
+{
+    if (!current_task || !current_task->is_user) return;
+    task_t *t = current_task;
+    t->exit_code = code;
+    t->state = TASK_ZOMBIE;   /* Linux 0.11 do_exit(): current->state = TASK_ZOMBIE */
+    printk("[FORK] pid=%d exit(%d) -> ZOMBIE\n", t->pid, code);
+
+    /* 唤醒阻塞在 wait 中的父进程（Linux: tell_father -> SIGCHLD） */
+    for (uint32_t i = 0; i < task_count; i++) {
+        if (tasks[i].state == TASK_BLOCKED && tasks[i].pid == t->parent_pid) {
+            tasks[i].state = TASK_RUNNABLE;
+            break;
+        }
+    }
+    sched_yield();
+    /* 子进程已被置 ZOMBIE，不会再被调度回来；保险停机 */
+    for (;;) { __asm__ volatile ("hlt"); }
+}
+
+int sched_wait(int pid, int *status)
+{
+    if (!current_task) return -1;
+    uint32_t me = current_task->pid;
+
+    for (;;) {
+        int have_child = 0;
+        for (uint32_t i = 0; i < task_count; i++) {
+            task_t *t = &tasks[i];
+            if (t->parent_pid != me) continue;
+            if (pid > 0 && t->pid != (uint32_t)pid) continue;
+            have_child = 1;
+            if (t->state != TASK_ZOMBIE) continue;
+
+            /* 找到 ZOMBIE 子进程：回收（Linux 0.11 release()） */
+            int code = t->exit_code;
+            uint32_t cpid = t->pid;
+            if (t->private_page)    pmm_free_page(t->private_page);
+            if (t->user_stack_phys) pmm_free_page(t->user_stack_phys);
+            t->state = TASK_UNUSED;
+            if (status) *status = code;
+            printk("[FORK] pid=%d wait -> reaped child pid=%d status=%d\n", me, cpid, code);
+            return (int)cpid;
+        }
+        if (!have_child) return -1;   /* ECHILD */
+
+        /* 有子进程但尚未退出：阻塞让出，等 exit 唤醒 */
+        current_task->state = TASK_BLOCKED;
+        sched_yield();
+        /* 被唤醒后 current_task 仍是本任务，回到循环重新扫描 */
+    }
 }
 
 /* 交互性加成（Linux 的 interactivity bonus）：
@@ -466,7 +623,10 @@ static int verify_user_isolation(void)
     task_t *u1 = find_user_task_by_tag(1);
     task_t *u2 = find_user_task_by_tag(2);
     if (!u1 || !u2 || !u1->pd_phys || !u2->pd_phys) return 0;
-    if (u1->state != TASK_DEAD || u2->state != TASK_DEAD) return 0;
+    /* SYS_EXIT 自 v0.8.0 起把用户进程置为 ZOMBIE（Linux 0.11 do_exit 语义），
+     * 旧版置 DEAD。两种终态都允许，保持默认构建验收向后兼容。 */
+    if (u1->state != TASK_DEAD && u1->state != TASK_ZOMBIE) return 0;
+    if (u2->state != TASK_DEAD && u2->state != TASK_ZOMBIE) return 0;
 
     uint32_t save_cr3;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(save_cr3));
@@ -602,6 +762,13 @@ int sched_stats_requested(void)
     return 1;
 }
 
+/* 终态判断：DEAD（旧版）与 ZOMBIE（v0.8.0 起，等待 wait 回收）都算已退出，
+ * 不计入调度份额统计；否则退出的用户进程会因 cpu_ticks=0 被误报 OFF。 */
+static int task_exited(const task_t *t)
+{
+    return t->state == TASK_DEAD || t->state == TASK_ZOMBIE;
+}
+
 /* ---- 优先级调度验收：实测 CPU 份额 vs 时间片比例期望 ----
  * 期望份额 = 本任务时间片 / 全部在用任务时间片之和（Linux 的时间片
  * 缩放语义：优先级越高 -> 时间片越长 -> CPU 份额越大）。
@@ -613,7 +780,7 @@ static void print_priority_verdict(void)
     int ok = 1;
 
     for (uint32_t i = 0; i < task_count; i++) {
-        if (tasks[i].state == TASK_UNUSED || tasks[i].state == TASK_DEAD) continue;
+        if (tasks[i].state == TASK_UNUSED || task_exited(&tasks[i])) continue;
         slice_total += tasks[i].slice_ticks;
         tick_total += tasks[i].cpu_ticks;
     }
@@ -622,7 +789,7 @@ static void print_priority_verdict(void)
     printk("[RESULT] priority share check (expected = time-slice ratio):\n");
     for (uint32_t i = 0; i < task_count; i++) {
         task_t *t = &tasks[i];
-        if (t->state == TASK_UNUSED || t->state == TASK_DEAD) continue;
+        if (t->state == TASK_UNUSED || task_exited(t)) continue;
         uint32_t exp = (t->slice_ticks * 100) / slice_total;
         uint32_t act = (t->cpu_ticks * 100) / tick_total;
         int diff = (int)act - (int)exp;
@@ -653,7 +820,8 @@ void sched_print_stats(void)
         printk("  pid=%d %-4s prio=%d eff=%d slice=%d cpu_ticks=%d share=%d%% wait_avg=%d %s%s\n",
                t->pid, t->name, t->prio, eff_prio(t), t->slice_ticks,
                t->cpu_ticks, share, t->wait_avg,
-               (t->state == TASK_DEAD) ? "(dead)" : "",
+               (t->state == TASK_DEAD) ? "(dead)" :
+               (t->state == TASK_ZOMBIE) ? "(zombie)" : "",
                t->expired ? " (expired)" : "");
     }
     print_priority_verdict();
@@ -717,4 +885,27 @@ void sched_demo(void)
     sched_running = 1;   /* 调度器正式开跑：此后创建任务可触发抢占 */
     jump_to_task(current_task->esp);
     for (;;) sched_yield();   /* 不可达，仅满足编译器 */
+}
+
+/* fork/wait/exit 演示（v0.8.0）：
+ * 只创建一个用户进程跑 fork_test_program。父进程 fork 出子进程 -> wait 阻塞
+ * -> 子进程 exit(42) 唤醒父 -> 父回收拿到 status=42。
+ * 采用协作式（sched_preempt_enabled=0）：切换完全由 wait/exit 中的 sched_yield
+ * 驱动，避免 timer 中断在复制地址空间/构造栈的中途切入导致竞态。 */
+extern void fork_test_program(void);
+void sched_fork_demo(void)
+{
+    sched_init();
+    sched_preempt_enabled = 0;   /* 协作式，逻辑由 wait/exit 显式让出驱动 */
+    printk("[OK] fork/wait/exit demo ready (cooperative)\n");
+
+    uint32_t ustack_top = USER_STACK_VADDR + USER_STACK_SIZE - 8;
+    int ppid = sched_create_user("fork-parent", (uint32_t)(uintptr_t)fork_test_program,
+                                 ustack_top, 1);
+    if (ppid < 0) { printk("[FORK] FAIL: cannot create parent task\n"); return; }
+
+    /* 先切到该任务的页目录，再单向切入其内核栈 */
+    if (current_task->pd_phys) paging_switch_dir(current_task->pd_phys);
+    jump_to_task(current_task->esp);
+    for (;;) { }
 }

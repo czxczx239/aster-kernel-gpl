@@ -18,6 +18,7 @@
 #define ASTER_SCHED_H
 
 #include <types.h>
+#include <idt.h>        /* registers_t：fork 复制 int 0x80 中断帧用 */
 
 /* Aster Kernel - 优先级轮转调度器
  * 设计依据：
@@ -82,6 +83,8 @@
 #define TASK_UNUSED   0
 #define TASK_RUNNABLE 1
 #define TASK_DEAD     2
+#define TASK_ZOMBIE   3   /* 已退出、等待父进程 wait 回收（Linux 0.11 exit.c 同名状态） */
+#define TASK_BLOCKED  4   /* 在 wait 中阻塞，等待子进程退出 */
 
 typedef void (*task_entry_t)(void);
 
@@ -99,6 +102,8 @@ typedef struct task {
     uint32_t user_code;    /* 用户态入口虚拟地址 */
     uint32_t user_stack;   /* 用户态栈顶虚拟地址 */
     uint32_t user_tag;     /* 用户进程标记（演示用） */
+    uint32_t parent_pid;   /* 父进程 pid（fork 设置，wait 匹配子进程用） */
+    int      exit_code;    /* 子进程退出码（ZOMBIE 时由 exit 写入，wait 读出） */
     uint32_t prio;         /* 优先级，0=最高（Linux 反向约定） */
     uint32_t slice_ticks;  /* 本任务时间片长度（tick），由 prio 缩放得出 */
     uint32_t slice_used;   /* 当前时间片已用 tick 数 */
@@ -116,6 +121,15 @@ int  sched_create(const char *name, task_entry_t entry);
 int  sched_create_user(const char *name, uint32_t code, uint32_t user_stack, uint32_t tag);
 /* 按 pid 查任务（供隔离验证用） */
 task_t *sched_task_by_pid(uint32_t pid);
+/* ---- 进程管理（v0.8.0，参考 Linux 0.11 copy_process / do_exit / sys_waitpid）----
+ * fork：复制当前用户进程的地址空间（私有页+用户栈页），子进程从 int 0x80
+ *       返回点以 eax=0 继续，父进程返回子进程 pid。
+ * exit：把当前用户进程置为 ZOMBIE 并记录退出码，唤醒阻塞中的父进程。
+ * wait：回收一个 ZOMBIE 子进程（pid 指定或 -1 表示任意），返回子进程 pid，
+ *       通过 *status 带回退出码；无子进程返回 -1(ECHILD)。 */
+int  sched_fork(registers_t *regs);
+void sched_exit(int code);
+int  sched_wait(int pid, int *status);
 /* 运行时调整优先级：0=最高。返回 0 成功，-1 失败。
  * 时间片会立即按新优先级重算（Linux set_user_nice 的简化版）。 */
 int  sched_set_priority(int pid, uint32_t prio);
@@ -131,6 +145,8 @@ void sched_yield(void);
 void sched_yield_highest(void);
 void sched_shutdown(void);
 void sched_demo(void);
+/* fork/wait/exit 演示：启动一个用户进程，它 fork 出子进程并 wait 回收 */
+void sched_fork_demo(void);
 
 /* 抢占式钩子：由 IRQ0 (timer) 在 EOI 之后调用。
  * scheduler 已启动且到达调度周期时，切到下一任务（切换点位于 ISR 栈内）。 */

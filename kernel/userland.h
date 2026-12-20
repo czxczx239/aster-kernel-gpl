@@ -25,6 +25,8 @@
 #define SYS_PUTS   2    /* ebx=以0结尾字符串地址 */
 #define SYS_GETPID 3    /* -> eax=pid */
 #define SYS_EXIT   4    /* ebx=退出码 */
+#define SYS_FORK   5    /* -> eax: 父=子进程pid, 子=0 (Linux 0.11/2.6 fork 语义) */
+#define SYS_WAIT   6    /* ebx=pid(-1=任意), ecx=status* -> eax=子进程pid 或 -1 */
 
 /* Linux errno 兼容：EFAULT(14) = "Bad address"，见 man7 write(2)/intro(3) */
 #define EFAULT 14

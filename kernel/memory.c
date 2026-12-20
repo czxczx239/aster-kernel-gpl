@@ -145,9 +145,12 @@ void paging_init(void)
 {
     uint32_t i, t;
 
-    /* 用户区页帧号（按 4KB 对齐） */
-    uint32_t user_code_page = ((uint32_t)(uintptr_t)&_user_start) & 0xFFFFF000u;
-    uint32_t user_code_end  = (((uint32_t)(uintptr_t)&_user_end) + 4095u) & 0xFFFFF000u;
+    /* 用户区页帧号（按 4KB 对齐）——必须转成物理地址再与 phys 比较。
+     * 高半构建下 &_user_start 是 0xC0109000，而下方 phys 遍历 0..16MB 低地址，
+     * 直接比较永不匹配 -> 用户代码页 PTE 缺 USER 位 -> Ring3 取指 #PF(ERR=0x5)。
+     * V2P() 在普通构建是恒等、高半构建减 0xC0000000，两种构建统一正确。 */
+    uint32_t user_code_page = V2P(&_user_start) & 0xFFFFF000u;
+    uint32_t user_code_end  = (V2P(&_user_end) + 4095u) & 0xFFFFF000u;
 
     /* 清空页目录 */
     for (i = 0; i < PD_ENTRIES; i++) page_directory[i] = 0;

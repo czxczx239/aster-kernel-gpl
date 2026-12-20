@@ -21,6 +21,7 @@
  *   用户数据段 GDT 条目4 -> selector 0x23 (DPL=3)
  */
 #include <userland.h>
+#include <string.h>     /* static inline memcpy：长字符串初始化在 Ring3 内联展开 */
 #include <gdt.h>
 #include <idt.h>
 #include <printk.h>
@@ -122,15 +123,29 @@ void syscall_dispatch(registers_t *regs)
     case SYS_GETPID:
         regs->eax = current_task ? current_task->pid : current_pid;
         break;
+    case SYS_FORK:
+        /* 传入完整中断帧：子进程从其 eip/useresp 恢复，eax 置 0 */
+        regs->eax = (uint32_t)sched_fork(regs);
+        break;
+    case SYS_WAIT: {
+        int status = 0;
+        if (regs->ecx && !is_user_range((uint32_t)regs->ecx, sizeof(int))) {
+            regs->eax = (uint32_t)-EFAULT;
+            break;
+        }
+        int pid = sched_wait((int)regs->ebx, &status);
+        if (pid > 0 && regs->ecx)
+            *(int *)(uintptr_t)regs->ecx = status;
+        regs->eax = (uint32_t)pid;
+        break;
+    }
     case SYS_EXIT:
-        regs->eax = 0;
-        printk("\n[USER] Process exited with code %d\n", regs->ebx);
+        /* 用户进程退出：置 ZOMBIE + 记录退出码 + 唤醒父进程（Linux 0.11 do_exit） */
         if (current_task && current_task->is_user) {
-            /* 用户进程退出：标记 DEAD 并让出，由调度器切到下一个任务 */
-            current_task->state = TASK_DEAD;
-            sched_yield();
+            sched_exit((int)regs->ebx);
             for (;;) { __asm__ volatile ("hlt"); }
         }
+        regs->eax = 0;
         serial_write("[USER] back in kernel.\n");
         for (;;) { __asm__ volatile ("hlt"); }
     default:
@@ -199,6 +214,45 @@ void user_program(uint32_t tag)
 }
 
 static void user_program_end(void) { (void)user_program_end; }
+
+/* ---- fork/wait/exit 测试用户程序 (v0.8.0) ----
+ * Ring3 调用 SYS_FORK：父进程返回子 pid(>0)，子进程返回 0。
+ * 子进程打印标记后 exit(42)；父进程 wait 拿到 status=42（内核侧校验打印）。
+ * 全部为 Ring3 指令 + int 0x80，字符串放用户栈。 */
+__attribute__((section(".user")))
+void fork_test_program(void)
+{
+    /* 每条 <= 31 字节：让 -O2 用 movl 立即数写入栈，不生成 memcpy 调用
+     * （-fno-builtin 下长字符串初始化会外链 memcpy，Ring3 无此符号） */
+    char s_parent[] = "U:parent fork>0 wait\n";
+    char s_child[]  = "U:child fork=0 exit42\n";
+    int pid, wpid, status;
+
+    /* 地址空间隔离验证：fork 前父在 USER_DATA_VADDR（用户栈页内）写标记。
+     * 子进程继承副本后改写它；父 wait 后应仍读到原值 => 证明地址空间已复制隔离。 */
+    *(volatile uint32_t *)USER_DATA_VADDR = 0xC0DE0001u;
+
+    __asm__ volatile ("int $0x80" : "=a"(pid) : "a"(SYS_FORK) : "memory");
+    if (pid == 0) {
+        /* 子进程：fork()==0，改写自己的数据槽（应只影响子进程物理页） */
+        *(volatile uint32_t *)USER_DATA_VADDR = 0xBABE0002u;
+        __asm__ volatile ("int $0x80" :: "a"(SYS_PUTS), "b"(s_child) : "memory");
+        __asm__ volatile ("int $0x80" :: "a"(SYS_EXIT), "b"(42) : "memory");
+        for (;;) { }
+    } else {
+        /* 父进程：wait 子进程，读回自己的数据槽并校验未被子进程改动 */
+        __asm__ volatile ("int $0x80" :: "a"(SYS_PUTS), "b"(s_parent) : "memory");
+        status = -1;
+        __asm__ volatile ("int $0x80" : "=a"(wpid) : "a"(SYS_WAIT), "b"(-1), "c"(&status) : "memory");
+        /* 退出码编码：status==42 且父标记完好 -> 0(PASS)，否则 1(FAIL) */
+        if (status == 42 && *(volatile uint32_t *)USER_DATA_VADDR == 0xC0DE0001u)
+            status = 0;
+        else
+            status = 1;
+        __asm__ volatile ("int $0x80" :: "a"(SYS_EXIT), "b"(status) : "memory");
+        for (;;) { }
+    }
+}
 
 /* 启动用户态：设置 TSS 内核栈，映射到低地址，iret 进 Ring3 */
 void userland_start(void)
