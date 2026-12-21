@@ -192,7 +192,7 @@ void kmain(uint32_t magic, multiboot_info_t *mbi)
     printk(" \\___/  |____/|_____\\____|____/  \n");
     printk_set_color(VGA_LIGHT_GRAY, VGA_BLACK);
 
-    printk("\nAster Kernel v0.1.0 - built from scratch\n");
+    printk("\nAster Kernel v0.9.0 - built from scratch\n");
     printk("Cross-compiled with i686-elf toolchain\n\n");
 
     /* 1. 全局描述符表 */

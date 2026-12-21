@@ -163,6 +163,8 @@ void syscall_dispatch(registers_t *regs)
 __attribute__((section(".user")))
 void user_program(uint32_t tag)
 {
+    (void)tag;   /* 保留参数以便将来传用户态起始标记 */
+
     /* 字符串放用户栈（局部数组），避免与函数共享 .user section 的类型冲突 */
     char msg[] = "Hello from Ring 3 user mode!\n";
 
